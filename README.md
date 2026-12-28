@@ -21,18 +21,26 @@ Settings are in the `CONFIG` block at the top of the script.
 
 ## YouTube Tweaks: Quality, Speed & Title
 
-`youtube_tweaks.user.js` has three features, all on by default:
+`youtube_tweaks.user.js` sets your preferred defaults on each video:
 
-- **Default 1440p:** picks 1440p, or the next best quality below it.
-- **Default 1.5x speed:** livestreams stay at 1x.
-- **Title fix:** clicking the video title no longer opens the description, and long titles are not clipped.
+| Setting | Choices | Default |
+| --- | --- | --- |
+| Resolution | 2160p, 1440p, 1080p, 720p, 480p, 360p, Off | 1440p |
+| Speed | 1x, 1.25x, 1.5x, 1.75x, 2x, Off | 1.5x |
+| View | Theater, Normal, Off | Theater |
+| Title fix | On, Off | On |
+| Menu items | On, Off | On |
+
+- If a video lacks the chosen resolution, the next one below is used.
+- Livestreams stay at 1x unless Speed is Off.
+- The title fix stops title clicks from opening the description and shows long titles in full.
 
 **Install:** with Violentmonkey enabled, open
 <https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/youtube_tweaks.user.js>
 
-To turn a feature on or off, click the Violentmonkey icon on a YouTube tab. Turning quality or speed off takes effect from the next video.
+To change settings, click the Violentmonkey icon on a YouTube tab and choose **⚙️ Settings** for dropdowns. With Menu items on, you can also click a setting in that menu to move to its next choice. Choosing Off takes effect from the next video.
 
-**Known limits:** the title fix works on the desktop layout only, Shorts are not handled, and a YouTube redesign can break the script.
+**Known limits:** View and the title fix work on the desktop layout only, Shorts are not handled, and a YouTube redesign can break the script.
 
 ## License
 
