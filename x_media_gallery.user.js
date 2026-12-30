@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.7.0
+// @version      2.9.3
 // @description  Full-ratio single media, plus a zoomable original-quality gallery for post photos.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -19,8 +19,14 @@
 // ==/UserScript==
 (() => {
   'use strict';
-  const MAX_TALL = 2.2, MAX_WIDE = 3.5, MEDIA = 'img[src*="pbs.twimg.com/media/"]';
-  let mode = GM_getValue('mode', 'gallery');
+
+  const MAX_TALL = 2.2;
+  const MAX_WIDE = 3.5;
+  const MAX_CONCURRENT_DOWNLOADS = 2;
+  const MEDIA = 'img[src*="pbs.twimg.com/media/"]';
+  const PHOTO_LINK = 'a[href*="/photo/"]';
+  const storedMode = GM_getValue('mode', 'gallery');
+  let mode = storedMode === 'asis' ? 'asis' : 'gallery';
 
   GM_addStyle(`
     .xg-btn{border:0;border-radius:99px;padding:6px 12px;background:#0009;color:#fff;font:600 13px sans-serif;cursor:pointer;text-shadow:0 1px 3px #000}
@@ -28,6 +34,7 @@
     .xg-open:hover{background:#1d9bf01a}
     #xg{position:fixed;inset:0;z-index:99999;background:#0009;display:none;touch-action:none;user-select:none;overflow:hidden}
     #xg img.xg-main{position:absolute;left:50%;top:50%;max-width:none;cursor:grab}
+    #xg img.xg-main:active{cursor:grabbing}
     #xg .xg-bar{position:absolute;top:10px;right:10px;display:flex;flex-direction:column;align-items:flex-end;gap:6px;color:#fff;font:13px sans-serif;text-shadow:0 0 3px #000,0 0 3px #000,0 1px 4px #000}
     #xg .xg-row{display:flex;align-items:center;gap:6px}
     #xg .xg-nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:44px;padding:0;font-size:24px}
@@ -48,365 +55,1202 @@
   `);
 
   const el = (tag, props = {}, ...kids) => {
-    const n = Object.assign(document.createElement(tag), props);
-    n.append(...kids);
-    return n;
-  };
-  const orig = (src) => {
-    const u = new URL(src);
-    u.searchParams.set('name', 'orig');
-    return u.href;
-  };
-  const statusOf = (a) => a.getAttribute('href').match(/\/status\/(\d+)\/photo\//)?.[1];
-  // All loaded photos of one post, in photo-number order
-  const photos = (article, id) => {
-    const found = new Map();
-    article.querySelectorAll(`a[href*="/status/${id}/photo/"]`).forEach((a) => {
-      const img = a.querySelector(MEDIA);
-      if (img) found.set(+a.getAttribute('href').split('/photo/')[1].split(/[/?]/)[0], img.src);
-    });
-    return [...found].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+      if (key.includes('-')) node.setAttribute(key, value);
+      else node[key] = value;
+    }
+    node.append(...kids);
+    return node;
   };
 
-  const prefixOf = (article, id) => {
-    const href = article.querySelector(`a[href*="/status/${id}/photo/"]`)?.getAttribute('href') || '';
-    return `${href.match(/([^/]+)\/status\//)?.[1] || 'x'}_${id}`;
-  };
+  function imageURL(src) {
+    try {
+      const url = new URL(src, location.href);
+      if (url.protocol !== 'https:' || url.hostname !== 'pbs.twimg.com') return null;
+      return url;
+    } catch {
+      return null;
+    }
+  }
+
+  function orig(src) {
+    const url = imageURL(src);
+    if (!url) throw new TypeError('Unsupported image URL');
+    url.searchParams.set('name', 'orig');
+    return url.href;
+  }
+
+  const statusIdFromHref = (href) => href?.match(/\/status\/(\d+)(?:\/|[?#]|$)/)?.[1] || null;
+  const statusOf = (anchor) => anchor?.getAttribute('href')?.match(/\/status\/(\d+)\/photo\//)?.[1] || null;
+  const belongsTo = (node, article) => node.closest('article') === article;
+
+  // Detect quote cards by comparing their timestamp/status ID with the outer post.
+  // A role=link wrapper containing a time element is not sufficient evidence by itself.
+  function isInQuote(node, article, ownerId) {
+    const outerId = ownerId;
+
+    for (let current = node.parentElement; current && current !== article; current = current.parentElement) {
+      if (current.getAttribute('role') !== 'link') continue;
+
+      const time = current.querySelector('time');
+      const timeAnchor = time?.closest('a[href*="/status/"]');
+      const timeId = statusIdFromHref(timeAnchor?.getAttribute('href'));
+
+      if (timeId && outerId && timeId !== outerId) return true;
+
+      // Some quote-card layouts expose a status link but no timestamp.
+      // Only treat it as a quote when there is a known outer-post ID to compare.
+      if (!timeId && outerId) {
+        for (const anchor of current.querySelectorAll('a[href*="/status/"]')) {
+          const linkedId = statusIdFromHref(anchor.getAttribute('href'));
+          if (linkedId && linkedId !== outerId) return true;
+        }
+      }
+    }
+
+    // Without a reliable outer-post ID, avoid guessing based only on wrapper shape.
+    return false;
+  }
+
+  // Canonical status ID of the outer post (from its non-quoted timestamp link).
+  function articleStatusId(article) {
+    for (const time of article.querySelectorAll('time')) {
+      const anchor = time.closest('a[href*="/status/"]');
+      if (!anchor || !belongsTo(anchor, article)) continue;
+      if (anchor.closest('[role="link"]') && anchor.closest('[role="link"]') !== anchor) continue;
+      const match = anchor.getAttribute('href')?.match(/\/status\/(\d+)/);
+      if (match) return match[1];
+    }
+    return null;
+  }
+
+  function photoNumberOf(anchor) {
+    const number = Number(anchor.getAttribute('href')?.split('/photo/')[1]?.split(/[/?#]/)[0]);
+    return Number.isInteger(number) && number > 0 ? number : null;
+  }
+
+  // Collect only photos belonging to the specified status ID within this article.
+  function photos(article, id) {
+    const found = new Map();
+    article.querySelectorAll(`a[href*="/status/${id}/photo/"]`).forEach((anchor) => {
+      if (!belongsTo(anchor, article)) return;
+      const img = anchor.querySelector(MEDIA);
+      if (!img) return;
+      const number = photoNumberOf(anchor);
+      const src = img.currentSrc || img.src;
+      if (number !== null && src) found.set(number, src);
+    });
+    return [...found].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+  }
+
+  function prefixOf(article, id) {
+    const anchor = [...article.querySelectorAll(`a[href*="/status/${id}/photo/"]`)]
+      .find((candidate) => belongsTo(candidate, article));
+    const href = anchor?.getAttribute('href') || '';
+    const username = href.match(/([^/]+)\/status\//)?.[1] || 'x';
+    return `${username}_${id}`.replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || `x_${id}`;
+  }
+
+  // Resolve effective light/dark button text color, skipping transparent ancestors.
+  function getButtonTextColor() {
+    let current = document.body;
+    while (current) {
+      const bg = getComputedStyle(current).backgroundColor;
+      const nums = bg.match(/[\d.]+/g)?.map(Number) || [];
+      const [red = 0, green = 0, blue = 0, alpha = 1] = nums;
+      if (alpha > 0) return red + green + blue > 382 ? '#0f1419' : '#e7e9ea';
+      current = current.parentElement;
+    }
+    return '#e7e9ea';
+  }
 
   // ---------- Gallery ----------
-  let list = [], prefix = 'x', index = 0, scale = 1, fit = 1, x = 0, y = 0, moved = false;
+  let list = [];
+  let prefix = 'x';
+  let index = 0;
+  let scale = 1;
+  let fit = 1;
+  let x = 0;
+  let y = 0;
+  let moved = false;
+  let imageWidth = 0;
+  let imageHeight = 0;
+  let imageRequest = 0;
+  let activeLoader = null;
+  let previousFocus = null;
+  let previousOverflow = null;
   const points = new Map();
-  const main = el('img', { className: 'xg-main', draggable: false });
+
+  const main = el('img', { className: 'xg-main', draggable: false, alt: 'Original image' });
   const info = el('span');
-  const button = (text, fn) => el('button', { className: 'xg-btn', textContent: text, onclick: fn });
+  const button = (text, fn, label = text) => el('button', {
+    className: 'xg-btn', textContent: text, type: 'button', 'aria-label': label, onclick: fn,
+  });
   const row = (...kids) => el('div', { className: 'xg-row' }, ...kids);
-  const prevBtn = button('‹', () => show(index - 1));
-  const nextBtn = button('›', () => show(index + 1));
+  const prevBtn = button('‹', () => show(index - 1), 'Previous image');
+  const nextBtn = button('›', () => show(index + 1), 'Next image');
+  const closeBtn = button('✕', () => close(), 'Close gallery');
   prevBtn.className += ' xg-nav xg-prev';
   nextBtn.className += ' xg-nav xg-next';
-  const openBtn = button('Open tab', () => GM_openInTab(orig(list[index]), { active: false }));
+
+  const openBtn = button('Open tab', () => {
+    const src = list[index];
+    if (!src) return;
+    try {
+      GM_openInTab(orig(src), { active: false });
+    } catch (error) {
+      console.warn('Could not open image URL', error);
+      setStatus('Invalid image URL', false, true);
+    }
+  });
+
   const openAllBtn = button('Open all', openAll);
-  const saveBtn = button('Download', () => save([list[index]], index, saveBtn));
-  const saveAllBtn = button('Download all', () => save(list, 0, saveAllBtn));
-  // Top right: viewing controls, then one action per line. Arrows sit on their own sides.
+  const saveBtn = button('Download', () => save([list[index]].filter(Boolean), index, saveBtn));
+  const saveAllBtn = button('Download all', () => save(list.slice(), 0, saveAllBtn));
+
   const bar = el('div', { className: 'xg-bar' },
-    row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), button('✕', () => close())),
+    row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), closeBtn),
     openBtn, openAllBtn, saveBtn, saveAllBtn);
+
   const thumbs = el('div', { className: 'xg-thumbs' });
   const statusText = el('span');
   const retryBtn = button('Retry', () => show(index));
-  const status = el('div', { className: 'xg-status' }, statusText, retryBtn);
-  // low: keep the message off the picture when a preview is showing
+  const status = el('div', { className: 'xg-status', role: 'status', 'aria-live': 'polite' }, statusText, retryBtn);
+
+  const box = el('div', {
+    id: 'xg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Original image gallery',
+    'aria-hidden': 'true', tabIndex: -1,
+  }, main, prevBtn, nextBtn, bar, thumbs, status);
+
+  document.body.append(box);
+
   function setStatus(text, retry = false, low = false) {
     status.hidden = !text;
     statusText.textContent = text;
     retryBtn.hidden = !retry;
     status.classList.toggle('low', low);
   }
-  const box = el('div', { id: 'xg' }, main, prevBtn, nextBtn, bar, thumbs, status);
-  document.body.append(box);
-  // Wheel over the strip scrolls it instead of zooming
-  thumbs.addEventListener('wheel', (e) => {
-    e.preventDefault(); e.stopPropagation();
-    thumbs.scrollLeft += (e.deltaX || e.deltaY) * (e.deltaMode === 1 ? 33 : 1);
+
+  // The thumbnail strip scrolls horizontally instead of zooming the image.
+  thumbs.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    thumbs.scrollLeft += (event.deltaX || event.deltaY) * (event.deltaMode === 1 ? 33 : 1);
   }, { passive: false });
-  // Hide the strip after 2s unless the pointer is on it
-  let hideTimer = 0, overThumbs = false;
+
+  let hideTimer = 0;
+  let overThumbs = false;
+
   function peek() {
     clearTimeout(hideTimer);
     thumbs.classList.remove('away');
-    if (!overThumbs) hideTimer = setTimeout(() => thumbs.classList.add('away'), 2000);
+    if (
+      !overThumbs &&
+      !thumbs.hidden &&
+      box.style.display === 'block' &&
+      !thumbs.querySelector(':focus-visible')
+    ) {
+      hideTimer = setTimeout(() => thumbs.classList.add('away'), 2000);
+    }
   }
-  // Track the pointer's height: more reliable than enter/leave on the strip
+
+  // Keep thumbnails visible when navigated via keyboard Tab.
+  thumbs.addEventListener('focusin', (event) => {
+    if (!event.target.matches(':focus-visible')) return;
+    clearTimeout(hideTimer);
+    thumbs.classList.remove('away');
+  });
+  thumbs.addEventListener('focusout', (event) => {
+    if (!thumbs.contains(event.relatedTarget)) peek();
+  });
+
   function hover(over) {
     if (over === overThumbs) return;
     overThumbs = over;
     peek();
   }
-  const atBottom = (e) => !thumbs.hidden && e.clientY >= innerHeight - 84;
-  box.addEventListener('pointermove', (e) => hover(atBottom(e)));
-  box.addEventListener('pointerdown', (e) => hover(atBottom(e)));
-  box.addEventListener('pointerup', (e) => { if (e.pointerType !== 'mouse') hover(false); });
+
+  const atBottom = (event) => !thumbs.hidden && event.clientY >= innerHeight - 84;
+  box.addEventListener('pointermove', (event) => hover(atBottom(event)));
+  box.addEventListener('pointerdown', (event) => hover(atBottom(event)));
+  box.addEventListener('pointerup', (event) => { if (event.pointerType !== 'mouse') hover(false); });
   box.addEventListener('pointercancel', () => hover(false));
   box.addEventListener('pointerleave', () => hover(false));
 
   // ---------- Open / download ----------
   let openTimer = 0;
-  function stopOpening() { clearTimeout(openTimer); openTimer = 0; openAllBtn.textContent = 'Open all'; }
-  // One background tab at a time so they don't all load at once; click again to stop
+
+  function stopOpening() {
+    clearTimeout(openTimer);
+    openTimer = 0;
+    openAllBtn.textContent = 'Open all';
+  }
+
+  // Open one background tab every 800ms; clicking the button again stops the queue.
   function openAll() {
-    if (openTimer) return stopOpening();
-    const queue = list.map(orig);
-    let i = 0;
+    if (openTimer) {
+      stopOpening();
+      return;
+    }
+
+    const queue = list.map((src) => {
+      try { return orig(src); } catch { return null; }
+    }).filter(Boolean);
+
+    let nextIndex = 0;
+
     const next = () => {
-      GM_openInTab(queue[i++], { active: false });
-      if (i >= queue.length) return stopOpening();
-      openAllBtn.textContent = `Stop (${i}/${queue.length})`;
-      openTimer = setTimeout(next, 800);
+      try {
+        if (nextIndex >= queue.length) {
+          stopOpening();
+          return;
+        }
+
+        GM_openInTab(queue[nextIndex++], { active: false });
+
+        if (nextIndex >= queue.length) {
+          stopOpening();
+          return;
+        }
+
+        openAllBtn.textContent = `Stop (${nextIndex}/${queue.length})`;
+        openTimer = setTimeout(next, 800);
+      } catch (error) {
+        console.error('Gallery tab opening failed', error);
+        stopOpening();
+      }
     };
+
     next();
   }
-  const getBytes = (url) => new Promise((resolve, reject) => GM_xmlhttpRequest({
-    method: 'GET', url, responseType: 'arraybuffer', timeout: 60000,
-    onload: (r) => (r.status === 200 ? resolve(new Uint8Array(r.response)) : reject(new Error(r.status))),
-    onerror: reject, ontimeout: reject,
-  }));
-  const fileName = (src, i) => `${prefix}_${String(i + 1).padStart(2, '0')}.${new URL(src).searchParams.get('format') || 'jpg'}`;
+
+  function getBytes(url) {
+    return new Promise((resolve, reject) => GM_xmlhttpRequest({
+      method: 'GET',
+      url,
+      responseType: 'arraybuffer',
+      timeout: 60000,
+      onload: (response) => {
+        if (response.status < 200 || response.status >= 300 || !response.response) {
+          reject(new Error(`HTTP ${response.status || 'error'}`));
+          return;
+        }
+
+        const contentType = response.responseHeaders?.match(/(?:^|\r?\n)content-type:\s*([^;\r\n]+)/i)?.[1]?.trim().toLowerCase() || '';
+        resolve({ data: new Uint8Array(response.response), mime: contentType });
+      },
+      onerror: reject,
+      ontimeout: () => reject(new Error('Request timed out')),
+    }));
+  }
+
+  function normalizeExt(raw) {
+    const ext = raw?.toLowerCase();
+    if (!['jpg', 'jpeg', 'png', 'webp', 'avif', 'gif', 'bmp', 'tif', 'tiff'].includes(ext)) return null;
+    if (ext === 'jpeg') return 'jpg';
+    if (ext === 'tiff') return 'tif';
+    return ext;
+  }
+
+  function extensionFor(src, mime) {
+    const byMime = {
+      'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png',
+      'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif',
+      'image/bmp': 'bmp', 'image/tiff': 'tif',
+    };
+
+    if (byMime[mime]) return byMime[mime];
+
+    const url = imageURL(src);
+    if (!url) return 'jpg';
+
+    return (
+      normalizeExt(url.searchParams.get('format')) ||
+      normalizeExt(url.pathname.match(/\.([a-z0-9]+)$/i)?.[1]) ||
+      'jpg'
+    );
+  }
+
+  function fileName(base, src, number, mime) {
+    return `${base}_${String(number + 1).padStart(2, '0')}.${extensionFor(src, mime)}`;
+  }
+
   function download(blob, name) {
-    const a = el('a', { href: URL.createObjectURL(blob), download: name });
-    box.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    const objectURL = URL.createObjectURL(blob);
+    const anchor = el('a', { href: objectURL, download: name, style: 'display:none' });
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(objectURL), 60000);
   }
-  const crcTable = Array.from({ length: 256 }, (_, n) => {
-    for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
-    return n >>> 0;
-  });
-  const crc32 = (d) => { let c = -1; for (let i = 0; i < d.length; i++) c = crcTable[(c ^ d[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
-  // Uncompressed zip: images are already compressed
-  function zip(files) {
-    const le = (...f) => { const b = []; for (const [v, n] of f) for (let i = 0; i < n; i++) b.push((v >>> (8 * i)) & 255); return new Uint8Array(b); };
-    const parts = [], dir = [];
-    let offset = 0;
-    for (const { name, data } of files) {
-      const n = new TextEncoder().encode(name);
-      const common = [[20, 2], [0x800, 2], [0, 2], [0, 2], [33, 2], [crc32(data), 4], [data.length, 4], [data.length, 4], [n.length, 2], [0, 2]];
-      parts.push(le([0x04034b50, 4], ...common), n, data);
-      dir.push(le([0x02014b50, 4], [20, 2], ...common, [0, 2], [0, 2], [0, 2], [0, 4], [offset, 4]), n);
-      offset += 30 + n.length + data.length;
+
+  const crcTable = Array.from({ length: 256 }, (_, number) => {
+    for (let bit = 0; bit < 8; bit++) {
+      number = number & 1 ? 0xedb88320 ^ (number >>> 1) : number >>> 1;
     }
-    const size = dir.reduce((t, d) => t + d.length, 0);
-    return new Blob([...parts, ...dir, le([0x06054b50, 4], [0, 4], [files.length, 2], [files.length, 2], [size, 4], [offset, 4], [0, 2])], { type: 'application/zip' });
+    return number >>> 0;
+  });
+
+  const crc32 = (data) => {
+    let crc = -1;
+    for (let i = 0; i < data.length; i++) {
+      crc = crcTable[(crc ^ data[i]) & 255] ^ (crc >>> 8);
+    }
+    return (crc ^ -1) >>> 0;
+  };
+
+  // Uncompressed ZIP: image files are already compressed. Reject ZIP32 overflows
+  // explicitly instead of silently generating a corrupt archive.
+  function zip(files) {
+    if (files.length > 0xffff) throw new Error('Too many files for a standard ZIP archive');
+
+    const littleEndian = (...fields) => {
+      const bytes = new Uint8Array(fields.reduce((total, field) => total + field[1], 0));
+      let offset = 0;
+
+      for (const [value, size] of fields) {
+        for (let i = 0; i < size; i++) bytes[offset++] = (value >>> (8 * i)) & 255;
+      }
+
+      return bytes;
+    };
+
+    const parts = [];
+    const directory = [];
+    let offset = 0;
+
+    for (const { name, data } of files) {
+      const encodedName = new TextEncoder().encode(name);
+
+      if (encodedName.length > 0xffff || data.length > 0xffffffff || offset > 0xffffffff) {
+        throw new Error('Archive exceeds standard ZIP32 limits');
+      }
+
+      const common = [
+        [20, 2], [0x800, 2], [0, 2], [0, 2], [33, 2],
+        [crc32(data), 4], [data.length, 4], [data.length, 4],
+        [encodedName.length, 2], [0, 2],
+      ];
+
+      parts.push(littleEndian([0x04034b50, 4], ...common), encodedName, data);
+
+      directory.push(
+        littleEndian([0x02014b50, 4], [20, 2], ...common,
+          [0, 2], [0, 2], [0, 2], [0, 4], [offset, 4]),
+        encodedName,
+      );
+
+      offset += 30 + encodedName.length + data.length;
+    }
+
+    const directorySize = directory.reduce((total, part) => total + part.length, 0);
+
+    if (offset > 0xffffffff || directorySize > 0xffffffff || offset + directorySize > 0xffffffff) {
+      throw new Error('Archive exceeds standard ZIP32 limits');
+    }
+
+    return new Blob([
+      ...parts,
+      ...directory,
+      littleEndian([0x06054b50, 4], [0, 2], [0, 2], [files.length, 2], [files.length, 2],
+        [directorySize, 4], [offset, 4], [0, 2]),
+    ], { type: 'application/zip' });
   }
+
   let saving = false;
+  const saveResetTimers = new WeakMap();
+
   async function save(srcs, first, btn) {
-    if (saving) return;
+    if (saving || !srcs.length) return;
+
     saving = true;
-    const label = btn.textContent, files = [], base = prefix, all = btn === saveAllBtn;
-    const names = srcs.map((src, i) => fileName(src, first + i)), urls = srcs.map(orig);
+
+    clearTimeout(saveResetTimers.get(btn));
+    saveResetTimers.delete(btn);
+
+    const originalLabel = btn === saveAllBtn ? 'Download all' : 'Download';
+    const base = prefix;
+    const isAll = btn === saveAllBtn;
+    let completed = 0;
     let failed = 0;
+
+    btn.textContent = `Saving 0/${srcs.length}`;
+
     try {
-      for (let i = 0; i < urls.length; i++) { // one at a time
-        btn.textContent = `Saving ${i + 1}/${urls.length}`;
-        try { files.push({ name: names[i], data: await getBytes(urls[i]) }); } catch { failed++; }
+      // Use a small worker pool to cap simultaneous requests without reverting
+      // to fully sequential downloads. Store by source index to preserve ZIP order.
+      const results = new Array(srcs.length);
+      let nextIndex = 0;
+
+      async function downloadWorker() {
+        while (true) {
+          const i = nextIndex++;
+          if (i >= srcs.length) return;
+
+          try {
+            const response = await getBytes(orig(srcs[i]));
+            results[i] = {
+              status: 'fulfilled',
+              value: {
+                name: fileName(base, srcs[i], first + i, response.mime),
+                data: response.data,
+                mime: response.mime,
+              },
+            };
+          } catch (error) {
+            console.warn(`Could not download gallery image ${first + i + 1}`, error);
+            results[i] = { status: 'rejected', reason: error };
+          } finally {
+            completed++;
+            btn.textContent = `Saving ${completed}/${srcs.length}`;
+          }
+        }
       }
+
+      const workerCount = Math.min(MAX_CONCURRENT_DOWNLOADS, srcs.length);
+      await Promise.all(Array.from({ length: workerCount }, () => downloadWorker()));
+
+      const files = [];
+
+      for (const result of results) {
+        if (result?.status === 'fulfilled') {
+          files.push(result.value);
+        } else {
+          failed++;
+        }
+      }
+
       if (files.length) {
-        if (all) download(zip(files), `${base}.zip`);
-        else download(new Blob([files[0].data]), files[0].name);
+        if (isAll) {
+          download(zip(files), `${base}.zip`);
+        } else {
+          download(
+            new Blob([files[0].data], { type: files[0].mime || 'application/octet-stream' }),
+            files[0].name,
+          );
+        }
       }
-      btn.textContent = failed ? `${failed} failed` : label;
-    } catch (err) {
-      console.error('Gallery save failed', err);
+
+      btn.textContent = failed ? `${failed} failed` : (files.length ? 'Saved' : 'Download failed');
+    } catch (error) {
+      console.error('Gallery save failed', error);
       btn.textContent = 'Save failed';
     } finally {
       saving = false;
-      if (btn.textContent !== label) setTimeout(() => { btn.textContent = label; }, 3000);
+
+      if (btn.textContent !== originalLabel) {
+        const timerId = setTimeout(() => {
+          btn.textContent = originalLabel;
+          saveResetTimers.delete(btn);
+        }, 3000);
+        saveResetTimers.set(btn, timerId);
+      }
     }
   }
 
+  // ---------- Image display / interaction ----------
   function draw() {
-    const limX = (main.naturalWidth * scale + innerWidth) / 2 - 60;
-    const limY = (main.naturalHeight * scale + innerHeight) / 2 - 60;
-    x = Math.max(-limX, Math.min(limX, x));
-    y = Math.max(-limY, Math.min(limY, y));
+    if (!imageWidth || !imageHeight) return;
+
+    // Keep the generous legacy pan range. The tighter image-overflow bounds
+    // made movement nearly impossible while the image was fitted to the viewport.
+    // The Fit button remains the quick way to recenter an image after dragging.
+    const limitX = Math.max(0, (imageWidth * scale + innerWidth) / 2 - 60);
+    const limitY = Math.max(0, (imageHeight * scale + innerHeight) / 2 - 60);
+
+    x = Math.max(-limitX, Math.min(limitX, x));
+    y = Math.max(-limitY, Math.min(limitY, y));
+
     main.style.transform = `translate(-50%,-50%) translate(${x}px,${y}px) scale(${scale})`;
   }
+
   function reset() {
-    fit = Math.min(1, innerWidth * 0.95 / main.naturalWidth, innerHeight * 0.88 / main.naturalHeight) || 1;
-    scale = fit; x = y = 0; draw();
-  }
-  function zoom(f, cx = innerWidth / 2, cy = innerHeight / 2) {
-    const next = Math.max(fit / 2, Math.min(10, scale * f)), r = next / scale;
-    const dx = cx - innerWidth / 2, dy = cy - innerHeight / 2;
-    x = dx - (dx - x) * r; y = dy - (dy - y) * r; scale = next; draw();
-  }
-  function show(i) {
-    index = (i + list.length) % list.length;
-    const src = list[index];
-    [...thumbs.children].forEach((t, n) => t.classList.toggle('on', n === index));
-    const active = thumbs.children[index];
-    thumbs.scrollLeft = active.offsetLeft - (thumbs.clientWidth - active.offsetWidth) / 2;
-    const count = `${index + 1}/${list.length}`;
-    info.textContent = count;
-    setStatus('Loading…');
-    main.style.visibility = 'hidden';
-    let preview = false;
-    main.onload = () => {
-      main.style.visibility = '';
-      info.textContent = `${count} · ${main.naturalWidth}×${main.naturalHeight}${preview ? ' · preview only' : ''}`;
-      if (preview) setStatus('Original failed to load', true, true);
-      else setStatus('');
-      reset();
-    };
-    main.onerror = () => {
-      if (preview) { setStatus('Failed to load', true); return; }
-      preview = true;
-      main.src = src;
-    };
-    main.src = orig(src);
-  }
-  function open(srcs, i = 0, name = 'x') {
-    stopOpening();
-    prefix = name; list = srcs; points.clear();
-    box.style.display = 'block';
-    overThumbs = false;
-    prevBtn.hidden = nextBtn.hidden = thumbs.hidden = list.length < 2;
-    thumbs.replaceChildren(...list.map((src, n) => el('button', { className: 'xg-thumb', title: `Image ${n + 1}`, onclick: () => show(n) },
-      el('img', { src, draggable: false }))));
-    document.documentElement.style.overflow = 'hidden';
-    show(i);
-    peek();
-  }
-  function close() {
-    stopOpening();
-    box.style.display = 'none';
-    document.documentElement.style.overflow = '';
+    if (!imageWidth || !imageHeight) return;
+
+    fit = Math.min(1, innerWidth * 0.95 / imageWidth, innerHeight * 0.88 / imageHeight) || 1;
+    scale = fit;
+    x = 0;
+    y = 0;
+
+    draw();
   }
 
-  box.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('button')) return;
+  function zoom(factor, centerX = innerWidth / 2, centerY = innerHeight / 2) {
+    if (!imageWidth || !imageHeight || !Number.isFinite(factor) || factor <= 0) return;
+
+    const next = Math.max(fit / 2, Math.min(10, scale * factor));
+    const ratio = next / scale;
+
+    const dx = centerX - innerWidth / 2;
+    const dy = centerY - innerHeight / 2;
+
+    x = dx - (dx - x) * ratio;
+    y = dy - (dy - y) * ratio;
+    scale = next;
+
+    draw();
+  }
+
+  function cancelImageLoad() {
+    if (!activeLoader) return;
+
+    activeLoader.onload = null;
+    activeLoader.onerror = null;
+    activeLoader.src = '';
+    activeLoader = null;
+  }
+
+  function show(requestedIndex) {
+    if (!list.length) return;
+
+    index = ((requestedIndex % list.length) + list.length) % list.length;
+
+    const src = list[index];
+    const request = ++imageRequest;
+
+    cancelImageLoad();
+
+    imageWidth = 0;
+    imageHeight = 0;
+
+    main.style.visibility = 'hidden';
+    main.removeAttribute('src');
+
+    setStatus('Loading…');
+
+    [...thumbs.children].forEach((thumb, number) => {
+      thumb.classList.toggle('on', number === index);
+    });
+
+    const activeThumb = thumbs.children[index];
+
+    if (activeThumb) {
+      thumbs.scrollLeft = activeThumb.offsetLeft - (thumbs.clientWidth - activeThumb.offsetWidth) / 2;
+    }
+
+    const count = `${index + 1}/${list.length}`;
+    info.textContent = count;
+
+    let originalURL;
+
+    try {
+      originalURL = orig(src);
+    } catch (error) {
+      console.warn('Invalid gallery image URL', error);
+      setStatus('Invalid image URL', true);
+      return;
+    }
+
+    const previewURL = src;
+
+    const loadCandidate = (url, isPreview) => {
+      const loader = new Image();
+      activeLoader = loader;
+      loader.decoding = 'async';
+
+      loader.onload = () => {
+        if (request !== imageRequest) return;
+
+        activeLoader = null;
+
+        imageWidth = loader.naturalWidth;
+        imageHeight = loader.naturalHeight;
+
+        if (!imageWidth || !imageHeight) {
+          setStatus('Image has invalid dimensions', true);
+          return;
+        }
+
+        main.src = url;
+        main.style.visibility = '';
+
+        info.textContent = `${count} · ${imageWidth}×${imageHeight}${isPreview ? ' · preview only' : ''}`;
+
+        if (isPreview) {
+          setStatus('Original failed to load', true, true);
+        } else {
+          setStatus('');
+        }
+
+        reset();
+      };
+
+      loader.onerror = () => {
+        if (request !== imageRequest) return;
+
+        activeLoader = null;
+
+        if (!isPreview && previewURL !== url) {
+          loadCandidate(previewURL, true);
+        } else {
+          main.removeAttribute('src');
+          setStatus('Failed to load', true);
+        }
+      };
+
+      loader.src = url;
+    };
+
+    loadCandidate(originalURL, false);
+  }
+
+  function lockPageScroll() {
+    if (previousOverflow) return;
+
+    const style = document.documentElement.style;
+
+    previousOverflow = {
+      value: style.getPropertyValue('overflow'),
+      priority: style.getPropertyPriority('overflow'),
+    };
+
+    style.setProperty('overflow', 'hidden');
+  }
+
+  function restorePageScroll() {
+    if (!previousOverflow) return;
+
+    const style = document.documentElement.style;
+
+    if (previousOverflow.value) {
+      style.setProperty('overflow', previousOverflow.value, previousOverflow.priority);
+    } else {
+      style.removeProperty('overflow');
+    }
+
+    previousOverflow = null;
+  }
+
+  function open(srcs, requestedIndex = 0, name = 'x') {
+    const validSources = [...new Set(srcs.filter((src) => imageURL(src)))];
+
+    if (!validSources.length) return;
+
+    stopOpening();
+    cancelImageLoad();
+    imageRequest++;
+
+    prefix = String(name || 'x').replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || 'x';
+    list = validSources;
+
+    points.clear();
+    moved = false;
+
+    if (box.style.display !== 'block') {
+      previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      lockPageScroll();
+    }
+
+    box.style.display = 'block';
+    box.setAttribute('aria-hidden', 'false');
+
+    overThumbs = false;
+
+    prevBtn.hidden = nextBtn.hidden = thumbs.hidden = list.length < 2;
+    thumbs.classList.remove('away');
+
+    thumbs.replaceChildren(...list.map((src, number) => el('button', {
+      className: 'xg-thumb',
+      title: `Image ${number + 1}`,
+      type: 'button',
+      'aria-label': `Show image ${number + 1}`,
+      onclick: () => show(number),
+    }, el('img', {
+      src,
+      loading: 'lazy',
+      decoding: 'async',
+      draggable: false,
+      alt: '',
+    }))));
+
+    show(requestedIndex);
+    peek();
+    closeBtn.focus({ preventScroll: true });
+  }
+
+  function close() {
+    if (box.style.display !== 'block') return;
+
+    stopOpening();
+    clearTimeout(hideTimer);
+
+    imageRequest++;
+    cancelImageLoad();
+
+    points.clear();
+    moved = false;
+
+    box.style.display = 'none';
+    box.setAttribute('aria-hidden', 'true');
+
+    main.removeAttribute('src');
+    main.style.visibility = 'hidden';
+
+    thumbs.replaceChildren();
+    thumbs.classList.remove('away');
+
+    list = [];
+
+    imageWidth = imageHeight = 0;
+
+    restorePageScroll();
+
+    if (previousFocus?.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+
+    previousFocus = null;
+  }
+
+  box.addEventListener('pointerdown', (event) => {
+    if (event.target.closest?.('button')) return;
+    // Leave finger swipes on the strip to its own scrolling
+    if (event.pointerType === 'touch' && event.target.closest?.('.xg-thumbs')) return;
+
     if (!points.size) moved = false;
-    points.set(e.pointerId, { x: e.clientX, y: e.clientY, onBackdrop: e.target === box });
-    box.setPointerCapture(e.pointerId);
+
+    points.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+      onBackdrop: event.target === box,
+    });
+
+    try {
+      box.setPointerCapture(event.pointerId);
+    } catch {
+      /* Pointer may already be unavailable. */
+    }
   });
-  box.addEventListener('pointermove', (e) => {
-    const p = points.get(e.pointerId);
-    if (!p) return;
-    const other = [...points].find(([id]) => id !== e.pointerId)?.[1];
-    const dx = e.clientX - p.x, dy = e.clientY - p.y;
-    if (other) { // pinch
-      const before = Math.hypot(p.x - other.x, p.y - other.y);
-      const after = Math.hypot(e.clientX - other.x, e.clientY - other.y);
-      if (before) zoom(after / before, (e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
+
+  box.addEventListener('pointermove', (event) => {
+    const point = points.get(event.pointerId);
+
+    if (!point) return;
+
+    const other = [...points].find(([pointerId]) => pointerId !== event.pointerId)?.[1];
+
+    const dx = event.clientX - point.x;
+    const dy = event.clientY - point.y;
+
+    if (other) {
+      const before = Math.hypot(point.x - other.x, point.y - other.y);
+      const after = Math.hypot(event.clientX - other.x, event.clientY - other.y);
+
+      if (before) {
+        zoom(after / before, (event.clientX + other.x) / 2, (event.clientY + other.y) / 2);
+      }
+
       moved = true;
     } else {
       if (!moved && Math.hypot(dx, dy) < 4) return;
-      moved = true; x += dx; y += dy; draw();
+
+      moved = true;
+      x += dx;
+      y += dy;
+
+      draw();
     }
-    p.x = e.clientX; p.y = e.clientY;
+
+    point.x = event.clientX;
+    point.y = event.clientY;
   });
-  const up = (e) => {
-    const p = points.get(e.pointerId);
-    points.delete(e.pointerId);
-    if (e.type === 'pointerup' && p?.onBackdrop && !moved) close();
+
+  const finishPointer = (event) => {
+    const point = points.get(event.pointerId);
+
+    points.delete(event.pointerId);
+
+    if (event.type === 'pointerup' && point?.onBackdrop && !moved) {
+      close();
+    }
+
+    if (!points.size) moved = false;
   };
-  box.addEventListener('pointerup', up);
-  box.addEventListener('pointercancel', up);
-  box.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const px = e.deltaY * (e.deltaMode === 1 ? 33 : 1);
-    zoom(Math.exp(-Math.max(-100, Math.min(100, px)) * 0.002), e.clientX, e.clientY);
+
+  box.addEventListener('pointerup', finishPointer);
+  box.addEventListener('pointercancel', finishPointer);
+
+  box.addEventListener('wheel', (event) => {
+    event.preventDefault();
+
+    const pixels = event.deltaY * (event.deltaMode === 1 ? 33 : 1);
+
+    zoom(
+      Math.exp(-Math.max(-100, Math.min(100, pixels)) * 0.002),
+      event.clientX,
+      event.clientY,
+    );
   }, { passive: false });
-  box.addEventListener('dblclick', (e) => {
-    if (e.target.closest('button, .xg-thumbs')) return;
-    if (Math.abs(scale - fit) < 0.01) zoom((fit < 1 ? 1 : 2) / scale, e.clientX, e.clientY);
-    else reset();
+
+  box.addEventListener('dblclick', (event) => {
+    if (event.target.closest?.('button, .xg-thumbs')) return;
+
+    if (Math.abs(scale - fit) < 0.01) {
+      zoom((fit < 1 ? 1 : 2) / scale, event.clientX, event.clientY);
+    } else {
+      reset();
+    }
   });
-  addEventListener('resize', () => { if (box.style.display === 'block') reset(); });
-  addEventListener('popstate', close); // browser Back/Forward
-  addEventListener('keydown', (e) => {
-    if (box.style.display !== 'block' || e.ctrlKey || e.metaKey || e.altKey) return;
-    const action = { Escape: close, ArrowLeft: () => show(index - 1), ArrowRight: () => show(index + 1),
-      '+': () => zoom(1.25), '=': () => zoom(1.25), '-': () => zoom(0.8), 0: reset }[e.key];
-    if (action) { e.preventDefault(); e.stopImmediatePropagation(); action(); }
+
+  addEventListener('resize', () => {
+    if (box.style.display === 'block') reset();
+  });
+
+  addEventListener('popstate', close);
+
+  addEventListener('keydown', (event) => {
+    if (box.style.display !== 'block' || event.ctrlKey || event.metaKey || event.altKey) return;
+
+    if (event.key === 'Tab') {
+      const focusable = [...box.querySelectorAll('button:not([hidden])')]
+        .filter((node) => node.offsetParent !== null);
+
+      if (!focusable.length) return;
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+
+      if (!box.contains(document.activeElement)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+
+      return;
+    }
+
+    const actions = {
+      Escape: close,
+      ArrowLeft: () => show(index - 1),
+      ArrowRight: () => show(index + 1),
+      '+': () => zoom(1.25),
+      '=': () => zoom(1.25),
+      '-': () => zoom(0.8),
+      '0': reset,
+    };
+
+    const action = actions[event.key];
+
+    if (action) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      action();
+    }
   }, true);
 
   // ---------- Mode toggle ----------
   let menuId;
+
   function menu() {
     if (menuId !== undefined) GM_unregisterMenuCommand(menuId);
-    const caption = `Carousel click: ${mode === 'gallery' ? 'Gallery' : 'As-is'} (switch)`;
-    menuId = GM_registerMenuCommand(caption, () => { mode = mode === 'gallery' ? 'asis' : 'gallery'; GM_setValue('mode', mode); menu(); }) ?? caption;
-  }
-  menu();
-  GM_registerMenuCommand('Show diagnostics', () => alert(
-    `posts: ${document.querySelectorAll('article').length}\nphoto links: ${document.querySelectorAll('article a[href*="/photo/"]').length}\n` +
-    `images: ${document.querySelectorAll('article ' + MEDIA).length}\ngallery buttons: ${document.querySelectorAll('.xg-open').length}`));
 
-  // One delegated listener, so re-rendered posts need no rebinding
-  addEventListener('click', (e) => {
-    if (mode !== 'gallery' || e.button || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    const a = e.target.closest?.('a[href*="/photo/"]');
-    if (!a) return;
-    const article = a.closest('article') || a.parentElement;
-    const srcs = photos(article, statusOf(a)), img = a.querySelector(MEDIA);
+    const caption = `Carousel click: ${mode === 'gallery' ? 'Gallery' : 'As-is'} (switch)`;
+
+    menuId = GM_registerMenuCommand(caption, () => {
+      mode = mode === 'gallery' ? 'asis' : 'gallery';
+      GM_setValue('mode', mode);
+      menu();
+    }) ?? caption;
+  }
+
+  menu();
+
+  GM_registerMenuCommand('Show diagnostics', () => alert(
+    `posts: ${document.querySelectorAll('article').length}\n` +
+    `photo links: ${document.querySelectorAll(`article ${PHOTO_LINK}`).length}\n` +
+    `images: ${document.querySelectorAll(`article ${MEDIA}`).length}\n` +
+    `gallery buttons: ${document.querySelectorAll('.xg-open').length}`,
+  ));
+
+  // One delegated listener handles posts inserted or rerendered by X.
+  addEventListener('click', (event) => {
+    if (mode !== 'gallery' || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+
+    const anchor = event.target.closest?.(PHOTO_LINK);
+
+    if (!anchor) return;
+
+    const article = anchor.closest('article');
+    const id = statusOf(anchor);
+
+    if (!article || !id || !belongsTo(anchor, article)) return;
+
+    const srcs = photos(article, id);
+    const img = anchor.querySelector(MEDIA);
+
     if (!srcs.length || !img) return;
-    e.preventDefault(); e.stopImmediatePropagation();
-    open(srcs, Math.max(0, srcs.indexOf(img.src)), prefixOf(article, statusOf(a)));
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    const current = img.currentSrc || img.src;
+
+    open(srcs, Math.max(0, srcs.indexOf(current)), prefixOf(article, id));
   }, true);
 
   // ---------- Full aspect ratio (single media only) ----------
-  const resized = new WeakMap(); // node -> { key, changes }
+  const resized = new WeakMap();
+
   function restore(node) {
-    for (const [style, prop, before, after] of resized.get(node)?.changes || []) {
-      if (style[prop] === after) style[prop] = before; // leave values X has since replaced
+    const record = resized.get(node);
+
+    for (const [style, property, before, after] of record?.changes || []) {
+      if (style[property] === after) style[property] = before;
     }
+
     resized.delete(node);
     node.classList.remove('xg-full');
   }
-  function uncrop(media, w, h) {
-    if (!w || !h || h / w > MAX_TALL || w / h > MAX_WIDE) return;
+
+  const mediaKey = (media) => (
+    media.querySelector?.(MEDIA)?.currentSrc || media.querySelector?.(MEDIA)?.src ||
+    media.currentSrc || media.src || ''
+  ).split('?')[0];
+
+  function uncrop(media, width, height) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+
+    if (height / width > MAX_TALL || width / height > MAX_WIDE) return;
+
     let node = media;
-    for (let i = 0; i < 8 && node && node.tagName !== 'ARTICLE'; i++, node = node.parentElement) {
-      const spacer = [...node.children].find((c) => c.style.paddingBottom && !c.childElementCount);
+
+    for (let depth = 0; depth < 8 && node && node.tagName !== 'ARTICLE'; depth++, node = node.parentElement) {
+      const spacer = [...node.children].find((child) => child.style.paddingBottom && !child.childElementCount);
+
       if (!spacer) continue;
       if (resized.has(node)) return;
+
       const changes = [];
-      const set = (style, prop, value) => {
-        const before = style[prop];
-        style[prop] = value;
-        changes.push([style, prop, before, style[prop]]);
+
+      const set = (style, property, value) => {
+        const before = style[property];
+
+        style[property] = value;
+
+        changes.push([style, property, before, style[property]]);
       };
-      set(spacer.style, 'paddingBottom', `${h / w * 100}%`);
+
+      set(spacer.style, 'paddingBottom', `${height / width * 100}%`);
       set(node.style, 'width', '100%');
-      set(node.style, 'maxWidth', `calc(85vh * ${w / h})`); // caps height without cropping
+      set(node.style, 'maxWidth', `calc(85vh * ${width / height})`);
+
       resized.set(node, { key: mediaKey(media), changes });
+
       node.classList.add('xg-full');
+
       return;
     }
   }
-  const mediaKey = (m) => (m.querySelector(MEDIA)?.src || m.currentSrc || m.src || '').split('?')[0];
 
-  function scan() {
-    document.querySelectorAll('article').forEach((article) => {
-      const links = [...article.querySelectorAll('a[href*="/photo/"]')].filter((a) => a.querySelector(MEDIA));
-      const ids = [...new Set(links.map(statusOf).filter(Boolean))];
-      const multi = ids.find((id) => photos(article, id).length > 1);
-      let btn = article.querySelector('.xg-open');
-      const videos = article.querySelectorAll('video');
-      const single = !multi && links.length + videos.length === 1 ? links[0] || videos[0] : null;
-      // Undo resizing on anything X has reused for different media
-      article.querySelectorAll('.xg-full').forEach((node) => {
-        if (!single || !node.contains(single) || resized.get(node)?.key !== mediaKey(single)) restore(node);
-      });
-      if (multi) {
-        if (!btn) {
-          btn = el('button', { className: 'xg-open', title: 'Open gallery' });
-          btn.onclick = (e) => { e.stopPropagation(); open(photos(article, btn.dataset.id), 0, prefixOf(article, btn.dataset.id)); };
-          // action row: the group with several controls and no media
-          const actions = [...article.querySelectorAll('[role="group"]')].find((g) =>
-            !g.querySelector(MEDIA) && g.querySelectorAll('a,button,[role="button"]').length >= 3);
-          if (actions) actions.before(btn); else article.append(btn);
-        }
-        // Match X's main text colour in light and dark themes
-        const [r, g, b] = getComputedStyle(document.body).backgroundColor.match(/\d+/g).map(Number);
-        btn.style.color = r + g + b > 382 ? '#0f1419' : '#e7e9ea';
-        btn.dataset.id = multi;
-        const text = `⊞ Gallery (${photos(article, multi).length})`;
-        if (btn.textContent !== text) btn.textContent = text;
-        return;
-      }
-      btn?.remove();
-      if (!single) return;
-      const img = links[0]?.querySelector(MEDIA);
-      if (img) uncrop(single, img.naturalWidth, img.naturalHeight);
-      else uncrop(single, single.videoWidth, single.videoHeight);
-    });
+  function owned(article, selector) {
+    return [...article.querySelectorAll(selector)]
+      .filter((node) => belongsTo(node, article));
   }
 
-  let timer = 0;
-  const schedule = () => { timer ||= setTimeout(() => { timer = 0; scan(); }, 150); };
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
-  addEventListener('load', schedule, true);
-  addEventListener('loadedmetadata', schedule, true);
-  schedule();
+  function scanArticle(article, getTextColor) {
+    if (!article?.isConnected || article.tagName !== 'ARTICLE') return;
+
+    const ownerId = articleStatusId(article);
+
+    // Single pass: group only the outer post's photos by status ID, excluding quote tweets.
+    const links = [];
+    const byStatus = new Map();
+
+    for (const anchor of owned(article, PHOTO_LINK)) {
+      const id = statusOf(anchor);
+      if (!id) continue;
+      if (ownerId ? id !== ownerId : isInQuote(anchor, article, null)) continue;
+
+      const img = anchor.querySelector(MEDIA);
+      if (!img) continue;
+
+      links.push({ anchor, img, id });
+
+      const number = photoNumberOf(anchor);
+      const src = img.currentSrc || img.src;
+      if (number !== null && src) {
+        if (!byStatus.has(id)) byStatus.set(id, new Map());
+        byStatus.get(id).set(number, src);
+      }
+    }
+
+    let multiId = null;
+    let multiCount = 0;
+    for (const [id, map] of byStatus) {
+      if (map.size > 1) {
+        multiId = id;
+        multiCount = map.size;
+        break;
+      }
+    }
+
+    const buttons = owned(article, '.xg-open');
+    let btn = buttons.shift() || null;
+    buttons.forEach((duplicate) => duplicate.remove());
+
+    const videos = owned(article, 'video')
+      .filter((video) => !isInQuote(video, article, ownerId));
+
+    const single = !multiId && links.length + videos.length === 1
+      ? links[0]?.anchor || videos[0]
+      : null;
+
+    // Restore any wrapper whose media was removed, replaced, or became part of a gallery.
+    owned(article, '.xg-full').forEach((node) => {
+      if (!single || !node.contains(single) || resized.get(node)?.key !== mediaKey(single)) {
+        restore(node);
+      }
+    });
+
+    if (multiId) {
+      if (!btn) {
+        btn = el('button', {
+          className: 'xg-open',
+          title: 'Open gallery',
+          type: 'button',
+        });
+
+        btn.onclick = (event) => {
+          event.stopPropagation();
+
+          const id = btn.dataset.id;
+          const currentPhotos = photos(article, id);
+
+          if (currentPhotos.length) {
+            open(currentPhotos, 0, prefixOf(article, id));
+          }
+        };
+
+        const actions = owned(article, '[role="group"]').find((group) =>
+          !group.querySelector(MEDIA) &&
+          !isInQuote(group, article, ownerId) &&
+          group.querySelectorAll('a,button,[role="button"]').length >= 3);
+
+        if (actions) {
+          actions.before(btn);
+        } else {
+          article.append(btn);
+        }
+      }
+
+      btn.style.color = getTextColor();
+      btn.dataset.id = multiId;
+
+      const text = `⊞ Gallery (${multiCount})`;
+
+      if (btn.textContent !== text) {
+        btn.textContent = text;
+      }
+
+      return;
+    }
+
+    btn?.remove();
+
+    if (!single) return;
+
+    const img = links[0]?.img;
+
+    if (img) {
+      uncrop(single, img.naturalWidth, img.naturalHeight);
+    } else {
+      uncrop(single, single.videoWidth, single.videoHeight);
+    }
+  }
+
+  // ---------- Incremental DOM scanning ----------
+  const pendingArticles = new Set();
+
+  let scanTimer = 0;
+  let fullScanPending = false;
+
+  function scheduleScan(full = false) {
+    if (full) fullScanPending = true;
+    if (scanTimer) return;
+
+    scanTimer = setTimeout(() => {
+      scanTimer = 0;
+
+      // Lazy single theme read shared across the whole flush batch.
+      let cachedTextColor = null;
+      const getTextColor = () => (cachedTextColor ??= getButtonTextColor());
+
+      if (fullScanPending) {
+        fullScanPending = false;
+        pendingArticles.clear();
+
+        document.querySelectorAll('article').forEach((article) => scanArticle(article, getTextColor));
+
+        return;
+      }
+
+      const batch = [...pendingArticles];
+      pendingArticles.clear();
+
+      batch.forEach((article) => scanArticle(article, getTextColor));
+    }, 120);
+  }
+
+  function queueArticle(article) {
+    if (!article || article.tagName !== 'ARTICLE' || !article.isConnected) return;
+
+    pendingArticles.add(article);
+    scheduleScan();
+  }
+
+  function queueSubtree(node) {
+    if (!(node instanceof Element)) return;
+
+    const owner = node.closest('article');
+
+    if (owner) queueArticle(owner);
+    if (node.matches('article')) queueArticle(node);
+
+    node.querySelectorAll('article').forEach(queueArticle);
+  }
+
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        queueArticle(record.target.closest('article'));
+        continue;
+      }
+
+      const owner = record.target instanceof Element
+        ? record.target.closest('article')
+        : null;
+
+      if (owner) queueArticle(owner);
+
+      for (const node of record.addedNodes) {
+        queueSubtree(node);
+      }
+    }
+  });
+
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['src', 'href'],
+  });
+
+  function onMediaReady(event) {
+    const target = event.target;
+
+    if (target instanceof Element && target.matches(`${MEDIA}, video`)) {
+      queueArticle(target.closest('article'));
+    }
+  }
+
+  addEventListener('load', onMediaReady, true);
+  addEventListener('loadedmetadata', onMediaReady, true);
+
+  scheduleScan(true);
 })();

@@ -66,11 +66,12 @@ The Violentmonkey menu switches photo clicks between **Gallery** and **As-is** (
 | Drag | Move the image |
 | Double-click | Switch between fit and zoomed |
 | 0 | Fit to screen |
+| Tab / Shift+Tab | Move between buttons |
 | Esc, or click the background | Close |
 
 Move the pointer to the bottom edge to bring back the thumbnails.
 
-**Known limits:** the gallery holds photos only, and only those X has loaded into the page, so check the count on large posts. A redesign of X can break the script.
+**Known limits:** the gallery holds photos only, and only those X has loaded into the page, so check the count on large posts. A quoted post inside another post gets no Gallery button and is not uncropped. A redesign of X can break the script.
 
 ## License
 
