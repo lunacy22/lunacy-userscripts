@@ -42,6 +42,36 @@ To change settings, click the Violentmonkey icon on a YouTube tab and choose **�
 
 **Known limits:** View and the title fix work on the desktop layout only, Shorts are not handled, and a YouTube redesign can break the script.
 
+## X Full Aspect Ratio & Original Gallery
+
+`x_media_gallery.user.js` changes how photos and videos are shown on X (x.com and twitter.com):
+
+- Posts with a single photo or video are shown uncropped, unless taller than 2.2:1 or wider than 3.5:1.
+- Posts with several items keep X's own layout.
+- Clicking a post photo opens a gallery with the original-quality image. Posts with several photos also get a **⊞ Gallery** button.
+- The gallery has zoom and pan, an auto-hiding thumbnail row, and a Retry button if an image fails to load.
+- Photos can be opened in new tabs or downloaded, one at a time or all together. **Download all** saves a single zip.
+
+Originals are fetched only in the gallery or when you open or download them, not while you scroll the feed.
+
+**Install:** with Violentmonkey enabled, open
+<https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/x_media_gallery.user.js>
+
+The Violentmonkey menu switches photo clicks between **Gallery** and **As-is** (X's own viewer).
+
+| Gallery control | Action |
+| --- | --- |
+| ← / → | Previous or next photo |
+| Mouse wheel, pinch, + / − | Zoom |
+| Drag | Move the image |
+| Double-click | Switch between fit and zoomed |
+| 0 | Fit to screen |
+| Esc, or click the background | Close |
+
+Move the pointer to the bottom edge to bring back the thumbnails.
+
+**Known limits:** the gallery holds photos only, and only those X has loaded into the page, so check the count on large posts. A redesign of X can break the script.
+
 ## License
 
 [PolyForm Noncommercial 1.0.0](LICENSE). Noncommercial use, changes and sharing are allowed. Commercial use is not.
