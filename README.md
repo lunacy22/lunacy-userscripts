@@ -42,13 +42,12 @@ To change settings, click the Violentmonkey icon on a YouTube tab and choose **�
 
 **Known limits:** View and the title fix work on the desktop layout only, Shorts are not handled, and a YouTube redesign can break the script.
 
-## X Full Aspect Ratio & Original Gallery
+## X Original Gallery
 
-`x_media_gallery.user.js` changes how photos and videos are shown on X (x.com and twitter.com):
+`x_media_gallery.user.js` adds an original-quality photo gallery to X (x.com and twitter.com). Violentmonkey lists it as **X Full Aspect Ratio & Original Gallery**. It no longer resizes photos or videos in the feed.
 
-- Posts with a single photo or video are shown uncropped, unless taller than 2.2:1 or wider than 3.5:1.
-- Posts with several items keep X's own layout.
-- Clicking a post photo opens a gallery with the original-quality image. Posts with several photos also get a **⊞ Gallery** button.
+- Clicking a post photo opens a gallery with the original-quality image. Posts with several photos also get a **⊞ Gallery** button, including for a quoted post's photos.
+- On a profile's Media tab, the gallery moves through the grid and scrolls the page so that more photos load.
 - The gallery has zoom and pan, an auto-hiding thumbnail row, and a Retry button if an image fails to load.
 - Photos can be opened in new tabs or downloaded, one at a time or all together. **Download all** saves a single zip.
 
@@ -71,7 +70,12 @@ The Violentmonkey menu switches photo clicks between **Gallery** and **As-is** (
 
 Move the pointer to the bottom edge to bring back the thumbnails.
 
-**Known limits:** the gallery holds photos only, and only those X has loaded into the page, so check the count on large posts. A quoted post inside another post gets no Gallery button and is not uncropped. A redesign of X can break the script.
+**Known limits:**
+
+- The gallery holds photos only, and only those X has loaded into the page, so check the count on large posts.
+- On the Media tab, only the first photo of a multi-photo post is included, and there is no **Open all**.
+- **Download all** keeps every photo in memory until the zip is saved, so very large sets can strain the browser.
+- A redesign of X can break the script.
 
 ## License
 

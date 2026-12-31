@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.9.3
-// @description  Full-ratio single media, plus a zoomable original-quality gallery for post photos.
+// @version      2.11.0
+// @description  Zoomable original-quality photo gallery for X posts and profile Media tabs.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_addStyle
@@ -20,8 +20,6 @@
 (() => {
   'use strict';
 
-  const MAX_TALL = 2.2;
-  const MAX_WIDE = 3.5;
   const MAX_CONCURRENT_DOWNLOADS = 2;
   const MEDIA = 'img[src*="pbs.twimg.com/media/"]';
   const PHOTO_LINK = 'a[href*="/photo/"]';
@@ -30,6 +28,7 @@
 
   GM_addStyle(`
     .xg-btn{border:0;border-radius:99px;padding:6px 12px;background:#0009;color:#fff;font:600 13px sans-serif;cursor:pointer;text-shadow:0 1px 3px #000}
+    #xg .xg-btn:disabled{opacity:.5;cursor:default}
     .xg-open{display:block;width:max-content;align-self:flex-start;margin:8px 0;border:1px solid #536471;background:none;font:600 13px sans-serif;cursor:pointer;padding:5px 12px;border-radius:99px}
     .xg-open:hover{background:#1d9bf01a}
     #xg{position:fixed;inset:0;z-index:99999;background:#0009;display:none;touch-action:none;user-select:none;overflow:hidden}
@@ -51,7 +50,6 @@
     #xg .xg-status.low{top:auto;bottom:100px}
     #xg .xg-status[hidden],#xg .xg-status [hidden]{display:none}
     #xg .xg-status button{pointer-events:auto;background:#1d9bf0}
-    .xg-full [style*="background-image"]{background-size:contain!important}
   `);
 
   const el = (tag, props = {}, ...kids) => {
@@ -188,14 +186,14 @@
     className: 'xg-btn', textContent: text, type: 'button', 'aria-label': label, onclick: fn,
   });
   const row = (...kids) => el('div', { className: 'xg-row' }, ...kids);
-  const prevBtn = button('‹', () => show(index - 1), 'Previous image');
-  const nextBtn = button('›', () => show(index + 1), 'Next image');
+  const prevBtn = button('‹', () => step(-1), 'Previous image');
+  const nextBtn = button('›', () => step(1), 'Next image');
   const closeBtn = button('✕', () => close(), 'Close gallery');
   prevBtn.className += ' xg-nav xg-prev';
   nextBtn.className += ' xg-nav xg-next';
 
   const openBtn = button('Open tab', () => {
-    const src = list[index];
+    const src = list[index]?.src;
     if (!src) return;
     try {
       GM_openInTab(orig(src), { active: false });
@@ -206,8 +204,8 @@
   });
 
   const openAllBtn = button('Open all', openAll);
-  const saveBtn = button('Download', () => save([list[index]].filter(Boolean), index, saveBtn));
-  const saveAllBtn = button('Download all', () => save(list.slice(), 0, saveAllBtn));
+  const saveBtn = button('Download', () => save([list[index]].filter(Boolean), saveBtn));
+  const saveAllBtn = button('Download all', () => save(list.slice(), saveAllBtn));
 
   const bar = el('div', { className: 'xg-bar' },
     row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), closeBtn),
@@ -294,7 +292,7 @@
       return;
     }
 
-    const queue = list.map((src) => {
+    const queue = list.map(({ src }) => {
       try { return orig(src); } catch { return null; }
     }).filter(Boolean);
 
@@ -461,10 +459,13 @@
   let saving = false;
   const saveResetTimers = new WeakMap();
 
-  async function save(srcs, first, btn) {
-    if (saving || !srcs.length) return;
+  async function save(records, btn) {
+    if (!records.length) return;
+    if (saving) return;
+    if (records.length > 50 && !confirm(`Download ${records.length} original photos into one zip?`)) return;
 
     saving = true;
+    saveBtn.disabled = saveAllBtn.disabled = true;
 
     clearTimeout(saveResetTimers.get(btn));
     saveResetTimers.delete(btn);
@@ -475,40 +476,41 @@
     let completed = 0;
     let failed = 0;
 
-    btn.textContent = `Saving 0/${srcs.length}`;
+    btn.textContent = `Saving 0/${records.length}`;
 
     try {
       // Use a small worker pool to cap simultaneous requests without reverting
       // to fully sequential downloads. Store by source index to preserve ZIP order.
-      const results = new Array(srcs.length);
+      const results = new Array(records.length);
       let nextIndex = 0;
 
       async function downloadWorker() {
         while (true) {
           const i = nextIndex++;
-          if (i >= srcs.length) return;
+          if (i >= records.length) return;
+          const { src, prefix: owner, number } = records[i];
 
           try {
-            const response = await getBytes(orig(srcs[i]));
+            const response = await getBytes(orig(src));
             results[i] = {
               status: 'fulfilled',
               value: {
-                name: fileName(base, srcs[i], first + i, response.mime),
+                name: fileName(owner, src, number - 1, response.mime),
                 data: response.data,
                 mime: response.mime,
               },
             };
           } catch (error) {
-            console.warn(`Could not download gallery image ${first + i + 1}`, error);
+            console.warn(`Could not download gallery image ${i + 1}`, error);
             results[i] = { status: 'rejected', reason: error };
           } finally {
             completed++;
-            btn.textContent = `Saving ${completed}/${srcs.length}`;
+            btn.textContent = `Saving ${completed}/${records.length}`;
           }
         }
       }
 
-      const workerCount = Math.min(MAX_CONCURRENT_DOWNLOADS, srcs.length);
+      const workerCount = Math.min(MAX_CONCURRENT_DOWNLOADS, records.length);
       await Promise.all(Array.from({ length: workerCount }, () => downloadWorker()));
 
       const files = [];
@@ -538,6 +540,7 @@
       btn.textContent = 'Save failed';
     } finally {
       saving = false;
+      saveBtn.disabled = saveAllBtn.disabled = false;
 
       if (btn.textContent !== originalLabel) {
         const timerId = setTimeout(() => {
@@ -606,7 +609,7 @@
 
     index = ((requestedIndex % list.length) + list.length) % list.length;
 
-    const src = list[index];
+    const { src } = list[index];
     const request = ++imageRequest;
 
     cancelImageLoad();
@@ -619,18 +622,9 @@
 
     setStatus('Loading…');
 
-    [...thumbs.children].forEach((thumb, number) => {
-      thumb.classList.toggle('on', number === index);
-    });
-
-    const activeThumb = thumbs.children[index];
-
-    if (activeThumb) {
-      thumbs.scrollLeft = activeThumb.offsetLeft - (thumbs.clientWidth - activeThumb.offsetWidth) / 2;
-    }
-
-    const count = `${index + 1}/${list.length}`;
-    info.textContent = count;
+    markThumb();
+    info.textContent = `${index + 1}/${list.length}`;
+    if (feed) followPage();
 
     let originalURL;
 
@@ -665,7 +659,7 @@
         main.src = url;
         main.style.visibility = '';
 
-        info.textContent = `${count} · ${imageWidth}×${imageHeight}${isPreview ? ' · preview only' : ''}`;
+        info.textContent = `${index + 1}/${list.length} · ${imageWidth}×${imageHeight}${isPreview ? ' · preview only' : ''}`;
 
         if (isPreview) {
           setStatus('Original failed to load', true, true);
@@ -695,6 +689,131 @@
     loadCandidate(originalURL, false);
   }
 
+  // ---------- Profile Media tab ----------
+  // Tiles are not inside articles, and X drops them as you scroll, so remember every one seen.
+  let feed = null; // { user, items: Map(key -> record), sorted: [record], waiting, notice, timer }
+  const onMediaTab = () => /^\/[^/]+\/media\/?$/.test(location.pathname);
+  const tileLinks = () => [...(document.querySelector('main') || document.body).querySelectorAll(PHOTO_LINK)]
+    .filter((a) => !box.contains(a) && statusOf(a) && photoNumberOf(a) && a.querySelector(MEDIA));
+  const tileKey = (a) => `${statusOf(a)}/${photoNumberOf(a)}`;
+
+  // Newest post first, matching the grid. list[i] always belongs to feed.sorted[i].
+  function collectTiles() {
+    let added = false;
+    for (const a of tileLinks()) {
+      const key = tileKey(a);
+      const top = a.getBoundingClientRect().top + scrollY; // lets us return after X drops the tile
+      const known = feed.items.get(key);
+      if (known) { known.top = top; continue; }
+      const img = a.querySelector(MEDIA);
+      const src = img.currentSrc || img.src;
+      if (!imageURL(src)) continue;
+      const id = statusOf(a);
+      const user = a.getAttribute('href').match(/([^/]+)\/status\//)?.[1] || feed.user;
+      feed.items.set(key, { key, id, order: BigInt(id), number: photoNumberOf(a), src, top, prefix: `${user}_${id}` });
+      added = true;
+    }
+    if (added) {
+      feed.sorted = [...feed.items.values()].sort((a, b) =>
+        (a.order === b.order ? a.number - b.number : a.order > b.order ? -1 : 1));
+    }
+    return added;
+  }
+
+  function openFeed(anchor) {
+    feed = { user: location.pathname.split('/')[1], items: new Map(), sorted: [], waiting: false, notice: false, timer: 0 };
+    collectTiles();
+    const items = feed.sorted;
+    const start = items.findIndex((item) => item.key === tileKey(anchor));
+    const current = feed; // open() resets state for ordinary galleries
+    open(items, Math.max(0, start), `${current.user}_media`, current);
+  }
+
+  function syncFeed() {
+    if (!feed || box.style.display !== 'block' || !collectTiles()) return;
+    const key = thumbs.children[index]?.dataset.key;
+    list = feed.sorted;
+    index = Math.max(0, feed.sorted.findIndex((item) => item.key === key));
+    buildThumbs();
+    markThumb();
+    info.textContent = info.textContent.replace(/^\d+\/\d+/, `${index + 1}/${list.length}`);
+    prevBtn.hidden = nextBtn.hidden = thumbs.hidden = list.length < 2;
+    const waiting = feed.waiting;
+    if (feed.notice) { // new photos arrived, so the old message is wrong
+      stopWaiting();
+      setStatus('');
+    }
+    if (waiting && index < list.length - 1) {
+      show(index + 1);
+    }
+  }
+
+  function stopWaiting() {
+    if (!feed) return;
+    clearTimeout(feed.timer);
+    feed.waiting = feed.notice = false;
+  }
+
+  // Keep the page behind the gallery in step so X lazy-loads the neighbours
+  function followPage() {
+    const item = feed.sorted[index];
+    const tile = tileLinks().find((a) => tileKey(a) === item.key);
+    // Near the end, put the tile at the top: it stays visible, with room below for X to load more
+    const nearEnd = index >= list.length - 4;
+    if (tile) tile.scrollIntoView({ block: nearEnd ? 'start' : 'center' });
+    else {
+      scrollTo(0, Math.max(0, item.top - (nearEnd ? 0 : innerHeight / 2)));
+      setTimeout(() => { // the stored position can be stale, e.g. after a window resize
+        if (feed && list[index]?.key === item.key) {
+          tileLinks().find((a) => tileKey(a) === item.key)?.scrollIntoView({ block: nearEnd ? 'start' : 'center' });
+        }
+      }, 300);
+    }
+  }
+
+  function step(delta) {
+    if (!feed) return show(index + delta);
+    stopWaiting();
+    const target = index + delta;
+    if (target < 0) return;
+    if (target < list.length) return show(target);
+    feed.waiting = feed.notice = true;
+    setStatus('Loading more\u2026', false, true);
+    scrollBy(0, innerHeight);
+    feed.timer = setTimeout(() => {
+      feed.waiting = false;
+      setStatus('No more photos loaded', false, true);
+    }, 5000);
+  }
+
+  function buildThumbs() {
+    const existing = new Map([...thumbs.children].map((node) => [node.dataset.key, node]));
+    list.forEach(({ key, src }, number) => {
+      let node = existing.get(key);
+      if (!node) {
+        node = el('button', {
+          className: 'xg-thumb',
+          type: 'button',
+          onclick: (event) => {
+            if (event.detail) node.blur(); // mouse click: don't keep focus on the strip
+            stopWaiting();
+            show([...thumbs.children].indexOf(node));
+          },
+        }, el('img', { src, loading: 'lazy', decoding: 'async', draggable: false, alt: '' }));
+        node.dataset.key = key;
+      }
+      node.title = `Image ${number + 1}`;
+      node.setAttribute('aria-label', `Show image ${number + 1}`);
+      if (thumbs.children[number] !== node) thumbs.insertBefore(node, thumbs.children[number] || null);
+    });
+  }
+
+  function markThumb() {
+    [...thumbs.children].forEach((thumb, number) => thumb.classList.toggle('on', number === index));
+    const active = thumbs.children[index];
+    if (active) thumbs.scrollLeft = active.offsetLeft - (thumbs.clientWidth - active.offsetWidth) / 2;
+  }
+
   function lockPageScroll() {
     if (previousOverflow) return;
 
@@ -722,17 +841,23 @@
     previousOverflow = null;
   }
 
-  function open(srcs, requestedIndex = 0, name = 'x') {
-    const validSources = [...new Set(srcs.filter((src) => imageURL(src)))];
+  function open(srcs, requestedIndex = 0, name = 'x', source = null) {
+    // Feed records arrive ready-made; a post's photo URLs are turned into the same shape
+    const base = String(name || 'x').replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || 'x';
+    const records = source ? srcs : [...new Set(srcs.filter((src) => imageURL(src)))]
+      .map((src, i) => ({ key: src, src, prefix: base, number: i + 1 }));
 
-    if (!validSources.length) return;
+    if (!records.length) return;
 
     stopOpening();
+    stopWaiting();
     cancelImageLoad();
     imageRequest++;
+    feed = source;
+    openAllBtn.hidden = !!feed; // the media tab can hold hundreds
 
-    prefix = String(name || 'x').replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || 'x';
-    list = validSources;
+    prefix = base;
+    list = records;
 
     points.clear();
     moved = false;
@@ -750,19 +875,8 @@
     prevBtn.hidden = nextBtn.hidden = thumbs.hidden = list.length < 2;
     thumbs.classList.remove('away');
 
-    thumbs.replaceChildren(...list.map((src, number) => el('button', {
-      className: 'xg-thumb',
-      title: `Image ${number + 1}`,
-      type: 'button',
-      'aria-label': `Show image ${number + 1}`,
-      onclick: () => show(number),
-    }, el('img', {
-      src,
-      loading: 'lazy',
-      decoding: 'async',
-      draggable: false,
-      alt: '',
-    }))));
+    thumbs.replaceChildren();
+    buildThumbs();
 
     show(requestedIndex);
     peek();
@@ -773,6 +887,8 @@
     if (box.style.display !== 'block') return;
 
     stopOpening();
+    stopWaiting();
+    feed = null;
     clearTimeout(hideTimer);
 
     imageRequest++;
@@ -927,8 +1043,8 @@
 
     const actions = {
       Escape: close,
-      ArrowLeft: () => show(index - 1),
-      ArrowRight: () => show(index + 1),
+      ArrowLeft: () => step(-1),
+      ArrowRight: () => step(1),
       '+': () => zoom(1.25),
       '=': () => zoom(1.25),
       '-': () => zoom(0.8),
@@ -976,6 +1092,14 @@
 
     if (!anchor) return;
 
+    if (onMediaTab() && !anchor.closest('article')) {
+      if (!statusOf(anchor) || !anchor.querySelector(MEDIA)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openFeed(anchor);
+      return;
+    }
+
     const article = anchor.closest('article');
     const id = statusOf(anchor);
 
@@ -994,63 +1118,56 @@
     open(srcs, Math.max(0, srcs.indexOf(current)), prefixOf(article, id));
   }, true);
 
-  // ---------- Full aspect ratio (single media only) ----------
-  const resized = new WeakMap();
-
-  function restore(node) {
-    const record = resized.get(node);
-
-    for (const [style, property, before, after] of record?.changes || []) {
-      if (style[property] === after) style[property] = before;
-    }
-
-    resized.delete(node);
-    node.classList.remove('xg-full');
-  }
-
-  const mediaKey = (media) => (
-    media.querySelector?.(MEDIA)?.currentSrc || media.querySelector?.(MEDIA)?.src ||
-    media.currentSrc || media.src || ''
-  ).split('?')[0];
-
-  function uncrop(media, width, height) {
-    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
-
-    if (height / width > MAX_TALL || width / height > MAX_WIDE) return;
-
-    let node = media;
-
-    for (let depth = 0; depth < 8 && node && node.tagName !== 'ARTICLE'; depth++, node = node.parentElement) {
-      const spacer = [...node.children].find((child) => child.style.paddingBottom && !child.childElementCount);
-
-      if (!spacer) continue;
-      if (resized.has(node)) return;
-
-      const changes = [];
-
-      const set = (style, property, value) => {
-        const before = style[property];
-
-        style[property] = value;
-
-        changes.push([style, property, before, style[property]]);
-      };
-
-      set(spacer.style, 'paddingBottom', `${height / width * 100}%`);
-      set(node.style, 'width', '100%');
-      set(node.style, 'maxWidth', `calc(85vh * ${width / height})`);
-
-      resized.set(node, { key: mediaKey(media), changes });
-
-      node.classList.add('xg-full');
-
-      return;
-    }
-  }
-
   function owned(article, selector) {
     return [...article.querySelectorAll(selector)]
       .filter((node) => belongsTo(node, article));
+  }
+
+  const isEmbedded = (article) => !!article.parentElement?.closest('article');
+
+  // Buttons go above the outer post's action row: one for its photos, one for a quoted post's
+  function updateButtons(article, ownerId, own, getTextColor) {
+    if (isEmbedded(article)) {
+      owned(article, '.xg-open').forEach((button) => button.remove());
+      return;
+    }
+    const targets = own ? [own] : [];
+    for (const quoted of article.querySelectorAll('article')) {
+      const ids = [...new Set(owned(quoted, PHOTO_LINK).map(statusOf).filter(Boolean))];
+      for (const id of ids) {
+        const count = photos(quoted, id).length;
+        if (count > 1) targets.push({ id, count, quoted: true });
+      }
+    }
+
+    const existing = new Map(owned(article, '.xg-open').map((button) => [button.dataset.id, button]));
+    const actions = owned(article, '[role="group"]').find((group) =>
+      !group.querySelector(MEDIA) &&
+      !isInQuote(group, article, ownerId) &&
+      group.querySelectorAll('a,button,[role="button"]').length >= 3);
+
+    for (const target of targets) {
+      let btn = existing.get(target.id);
+      existing.delete(target.id);
+      if (!btn) {
+        const created = el('button', { className: 'xg-open', title: 'Open gallery', type: 'button' });
+        created.dataset.id = target.id;
+        created.onclick = (event) => {
+          event.stopPropagation();
+          const id = created.dataset.id;
+          const source = [article, ...article.querySelectorAll('article')].find((a) => photos(a, id).length);
+          if (source) open(photos(source, id), 0, prefixOf(source, id));
+        };
+        if (actions) actions.before(created);
+        else article.append(created);
+        btn = created;
+      }
+      btn.style.color = getTextColor();
+      const label = target.quoted && own ? 'Quoted gallery' : 'Gallery';
+      const text = `⊞ ${label} (${target.count})`;
+      if (btn.textContent !== text) btn.textContent = text;
+    }
+    existing.forEach((button) => button.remove());
   }
 
   function scanArticle(article, getTextColor) {
@@ -1090,78 +1207,9 @@
       }
     }
 
-    const buttons = owned(article, '.xg-open');
-    let btn = buttons.shift() || null;
-    buttons.forEach((duplicate) => duplicate.remove());
 
-    const videos = owned(article, 'video')
-      .filter((video) => !isInQuote(video, article, ownerId));
+    updateButtons(article, ownerId, multiId ? { id: multiId, count: multiCount } : null, getTextColor);
 
-    const single = !multiId && links.length + videos.length === 1
-      ? links[0]?.anchor || videos[0]
-      : null;
-
-    // Restore any wrapper whose media was removed, replaced, or became part of a gallery.
-    owned(article, '.xg-full').forEach((node) => {
-      if (!single || !node.contains(single) || resized.get(node)?.key !== mediaKey(single)) {
-        restore(node);
-      }
-    });
-
-    if (multiId) {
-      if (!btn) {
-        btn = el('button', {
-          className: 'xg-open',
-          title: 'Open gallery',
-          type: 'button',
-        });
-
-        btn.onclick = (event) => {
-          event.stopPropagation();
-
-          const id = btn.dataset.id;
-          const currentPhotos = photos(article, id);
-
-          if (currentPhotos.length) {
-            open(currentPhotos, 0, prefixOf(article, id));
-          }
-        };
-
-        const actions = owned(article, '[role="group"]').find((group) =>
-          !group.querySelector(MEDIA) &&
-          !isInQuote(group, article, ownerId) &&
-          group.querySelectorAll('a,button,[role="button"]').length >= 3);
-
-        if (actions) {
-          actions.before(btn);
-        } else {
-          article.append(btn);
-        }
-      }
-
-      btn.style.color = getTextColor();
-      btn.dataset.id = multiId;
-
-      const text = `⊞ Gallery (${multiCount})`;
-
-      if (btn.textContent !== text) {
-        btn.textContent = text;
-      }
-
-      return;
-    }
-
-    btn?.remove();
-
-    if (!single) return;
-
-    const img = links[0]?.img;
-
-    if (img) {
-      uncrop(single, img.naturalWidth, img.naturalHeight);
-    } else {
-      uncrop(single, single.videoWidth, single.videoHeight);
-    }
   }
 
   // ---------- Incremental DOM scanning ----------
@@ -1201,6 +1249,8 @@
     if (!article || article.tagName !== 'ARTICLE' || !article.isConnected) return;
 
     pendingArticles.add(article);
+    const outer = article.parentElement?.closest('article');
+    if (outer) pendingArticles.add(outer);
     scheduleScan();
   }
 
@@ -1215,7 +1265,15 @@
     node.querySelectorAll('article').forEach(queueArticle);
   }
 
+  let feedTimer = 0;
+  const hasTile = (node) => node instanceof Element && !box.contains(node) &&
+    (!!node.closest(PHOTO_LINK) || !!node.querySelector(PHOTO_LINK));
+  const touchesTiles = (record) => (record.type === 'attributes'
+    ? hasTile(record.target)
+    : [...record.addedNodes].some(hasTile));
   const observer = new MutationObserver((records) => {
+    if (feed && records.some(touchesTiles)) feedTimer ||= setTimeout(() => { feedTimer = 0; syncFeed(); }, 150);
+
     for (const record of records) {
       if (record.type === 'attributes') {
         queueArticle(record.target.closest('article'));
@@ -1240,17 +1298,6 @@
     attributes: true,
     attributeFilter: ['src', 'href'],
   });
-
-  function onMediaReady(event) {
-    const target = event.target;
-
-    if (target instanceof Element && target.matches(`${MEDIA}, video`)) {
-      queueArticle(target.closest('article'));
-    }
-  }
-
-  addEventListener('load', onMediaReady, true);
-  addEventListener('loadedmetadata', onMediaReady, true);
 
   scheduleScan(true);
 })();
