@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.11.1
+// @version      2.13.0
 // @description  Zoomable original-quality photo gallery for X posts and profile Media tabs.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -13,6 +13,7 @@
 // @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
 // @connect      pbs.twimg.com
+// @connect      cdn.syndication.twimg.com
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f1419'/%3E%3Crect x='11' y='15' width='42' height='34' rx='5' fill='none' stroke='%231d9bf0' stroke-width='4'/%3E%3Ccircle cx='24' cy='27' r='4.5' fill='%231d9bf0'/%3E%3Cpath d='M16 44l12-12 8 8 6-6 8 10' fill='none' stroke='%23e7e9ea' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E
 // @inject-into  content
 // @run-at       document-idle
@@ -29,7 +30,8 @@
   GM_addStyle(`
     .xg-btn{border:0;border-radius:99px;padding:6px 12px;background:#0009;color:#fff;font:600 13px sans-serif;cursor:pointer;text-shadow:0 1px 3px #000}
     #xg .xg-btn:disabled{opacity:.5;cursor:default}
-    .xg-open{display:block;width:max-content;align-self:flex-start;margin:8px 0;border:1px solid #536471;background:none;font:600 13px sans-serif;cursor:pointer;padding:5px 12px;border-radius:99px}
+    .xg-buttons{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+    .xg-open{border:1px solid #536471;background:none;font:600 13px sans-serif;cursor:pointer;padding:5px 12px;border-radius:99px}
     .xg-open:hover{background:#1d9bf01a}
     #xg{position:fixed;inset:0;z-index:99999;background:#0009;display:none;touch-action:none;user-select:none;overflow:hidden}
     #xg img.xg-main{position:absolute;left:50%;top:50%;max-width:none;cursor:grab}
@@ -79,49 +81,10 @@
     return url.href;
   }
 
-  const statusIdFromHref = (href) => href?.match(/\/status\/(\d+)(?:\/|[?#]|$)/)?.[1] || null;
   const statusOf = (anchor) => anchor?.getAttribute('href')?.match(/\/status\/(\d+)\/photo\//)?.[1] || null;
-  const belongsTo = (node, article) => node.closest('article') === article;
-
-  // Detect quote cards by comparing their timestamp/status ID with the outer post.
-  // A role=link wrapper containing a time element is not sufficient evidence by itself.
-  function isInQuote(node, article, ownerId) {
-    const outerId = ownerId;
-
-    for (let current = node.parentElement; current && current !== article; current = current.parentElement) {
-      if (current.getAttribute('role') !== 'link') continue;
-
-      const time = current.querySelector('time');
-      const timeAnchor = time?.closest('a[href*="/status/"]');
-      const timeId = statusIdFromHref(timeAnchor?.getAttribute('href'));
-
-      if (timeId && outerId && timeId !== outerId) return true;
-
-      // Some quote-card layouts expose a status link but no timestamp.
-      // Only treat it as a quote when there is a known outer-post ID to compare.
-      if (!timeId && outerId) {
-        for (const anchor of current.querySelectorAll('a[href*="/status/"]')) {
-          const linkedId = statusIdFromHref(anchor.getAttribute('href'));
-          if (linkedId && linkedId !== outerId) return true;
-        }
-      }
-    }
-
-    // Without a reliable outer-post ID, avoid guessing based only on wrapper shape.
-    return false;
-  }
-
-  // Canonical status ID of the outer post (from its non-quoted timestamp link).
-  function articleStatusId(article) {
-    for (const time of article.querySelectorAll('time')) {
-      const anchor = time.closest('a[href*="/status/"]');
-      if (!anchor || !belongsTo(anchor, article)) continue;
-      if (anchor.closest('[role="link"]') && anchor.closest('[role="link"]') !== anchor) continue;
-      const match = anchor.getAttribute('href')?.match(/\/status\/(\d+)/);
-      if (match) return match[1];
-    }
-    return null;
-  }
+  // A photo belongs to the nearest post or quote card around it
+  const SCOPE = 'article,[data-slot="embedded-tweet-frame"],[role="link"][data-href*="/status/"],[role="link"]:has(time)';
+  const belongsTo = (node, scope) => node.closest(SCOPE) === scope;
 
   function photoNumberOf(anchor) {
     const number = Number(anchor.getAttribute('href')?.split('/photo/')[1]?.split(/[/?#]/)[0]);
@@ -139,7 +102,10 @@
       const src = img.currentSrc || img.src;
       if (number !== null && src) found.set(number, src);
     });
-    return [...found].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+    const sorted = [...found].sort((a, b) => a[0] - b[0]);
+    const srcs = sorted.map((entry) => entry[1]);
+    srcs.numbers = sorted.map((entry) => entry[0]);
+    return srcs;
   }
 
   function prefixOf(article, id) {
@@ -209,13 +175,15 @@
     }
   });
 
+  const loadBtn = button('Load all post photos', () => loadPost());
+  const postNote = el('span', { role: 'status' });
   const openAllBtn = button('Open all', openAll);
   const saveBtn = button('Download', () => save([list[index]].filter(Boolean), saveBtn));
   const saveAllBtn = button('Download all', () => save(list.slice(), saveAllBtn));
 
   const bar = el('div', { className: 'xg-bar' },
     row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), closeBtn),
-    viewBtn, openBtn, openAllBtn, saveBtn, saveAllBtn);
+    postNote, loadBtn, viewBtn, openBtn, openAllBtn, saveBtn, saveAllBtn);
 
   const thumbs = el('div', { className: 'xg-thumbs' });
   const statusText = el('span');
@@ -629,6 +597,7 @@
     setStatus('Loading…');
 
     markThumb();
+    markPost();
     info.textContent = `${index + 1}/${list.length}`;
     if (feed) followPage();
 
@@ -710,20 +679,87 @@
       const key = tileKey(a);
       const top = a.getBoundingClientRect().top + scrollY; // lets us return after X drops the tile
       const known = feed.items.get(key);
-      if (known) { known.top = top; continue; }
+      if (known) { known.top = top; known.multi ||= isStacked(a); continue; }
       const img = a.querySelector(MEDIA);
       const src = img.currentSrc || img.src;
       if (!imageURL(src)) continue;
       const id = statusOf(a);
       const user = a.getAttribute('href').match(/([^/]+)\/status\//)?.[1] || feed.user;
-      feed.items.set(key, { key, id, order: BigInt(id), number: photoNumberOf(a), src, top, prefix: `${user}_${id}` });
+      feed.items.set(key, { key, id, order: BigInt(id), number: photoNumberOf(a), src, top, multi: isStacked(a), prefix: `${user}_${id}` });
       added = true;
     }
-    if (added) {
-      feed.sorted = [...feed.items.values()].sort((a, b) =>
-        (a.order === b.order ? a.number - b.number : a.order > b.order ? -1 : 1));
-    }
+    if (added) sortFeed();
     return added;
+  }
+
+  function sortFeed() {
+    feed.sorted = [...feed.items.values()].sort((a, b) =>
+      (a.order === b.order ? a.number - b.number : a.order > b.order ? -1 : 1));
+  }
+
+  // X marks a multi-photo tile with a small icon over it
+  const isStacked = (a) => !!a.querySelector('svg') ||
+    (a.parentElement.querySelectorAll(PHOTO_LINK).length === 1 && !!a.parentElement.querySelector('svg'));
+
+  // The tile shows only the first photo. X's public embed lookup lists them all; asked only on request.
+  function fetchPostPhotos(id) {
+    const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+    return new Promise((resolve, reject) => GM_xmlhttpRequest({
+      method: 'GET',
+      url: `https://cdn.syndication.twimg.com/tweet-result?id=${id}&token=${token}`,
+      anonymous: true,
+      timeout: 20000,
+      onload: (response) => {
+        try {
+          const post = JSON.parse(response.responseText);
+          const media = post.mediaDetails?.filter((m) => m.type === 'photo').map((m) => m.media_url_https) ||
+            post.photos?.map((p) => p.url) || [];
+          const srcs = media.filter((src) => imageURL(src));
+          if (srcs.length) resolve(srcs); else reject(new Error('No photos listed'));
+        } catch (error) { reject(error); }
+      },
+      onerror: reject,
+      ontimeout: () => reject(new Error('Request timed out')),
+    }));
+  }
+
+  async function loadPost() {
+    const current = feed;
+    const record = list[index];
+    if (!current || !record || record.total) return;
+    loadBtn.disabled = true;
+    loadBtn.textContent = 'Loading post…';
+    try {
+      const srcs = await fetchPostPhotos(record.id);
+      if (feed !== current) return;
+      srcs.forEach((src, n) => {
+        const key = `${record.id}/${n + 1}`;
+        const known = current.items.get(key);
+        if (known) known.total = srcs.length;
+        else current.items.set(key, { ...record, key, number: n + 1, src, total: srcs.length });
+      });
+      record.total = srcs.length;
+      sortFeed();
+      refreshFeed();
+      if (srcs.length === 1 && list[index]?.id === record.id) setStatus('This post has only one photo', false, true);
+    } catch (error) {
+      console.warn('Could not load the post photos', error);
+      if (feed === current && list[index] === record) setStatus('Could not load this post. Try View post.', false, true);
+    } finally {
+      loadBtn.disabled = false;
+      markPost();
+    }
+  }
+
+  // Say which photos have siblings, and offer to load them
+  function markPost() {
+    const record = feed && list[index];
+    loadBtn.hidden = !record || !!record.total;
+    if (loadBtn.textContent !== 'Loading post…' || !loadBtn.disabled) loadBtn.textContent = 'Load all post photos';
+    postNote.textContent = !record ? ''
+      : record.total > 1 ? `Photo ${record.number} of ${record.total} in this post`
+        : record.multi && !record.total ? '⧉ This post has more photos' : '';
+    postNote.hidden = !postNote.textContent;
   }
 
   function openFeed(anchor) {
@@ -736,12 +772,16 @@
   }
 
   function syncFeed() {
-    if (!feed || box.style.display !== 'block' || !collectTiles()) return;
+    if (feed && box.style.display === 'block' && collectTiles()) refreshFeed();
+  }
+
+  function refreshFeed() {
     const key = thumbs.children[index]?.dataset.key;
     list = feed.sorted;
     index = Math.max(0, feed.sorted.findIndex((item) => item.key === key));
     buildThumbs();
     markThumb();
+    markPost();
     info.textContent = info.textContent.replace(/^\d+\/\d+/, `${index + 1}/${list.length}`);
     prevBtn.hidden = nextBtn.hidden = thumbs.hidden = list.length < 2;
     const waiting = feed.waiting;
@@ -763,18 +803,31 @@
   // Keep the page behind the gallery in step so X lazy-loads the neighbours
   function followPage() {
     const item = feed.sorted[index];
-    const tile = tileLinks().find((a) => tileKey(a) === item.key);
+    const tile = tileLinks().find((a) => statusOf(a) === item.id);
     // Near the end, put the tile at the top: it stays visible, with room below for X to load more
     const nearEnd = index >= list.length - 4;
-    if (tile) tile.scrollIntoView({ block: nearEnd ? 'start' : 'center' });
-    else {
-      scrollTo(0, Math.max(0, item.top - (nearEnd ? 0 : innerHeight / 2)));
-      setTimeout(() => { // the stored position can be stale, e.g. after a window resize
-        if (feed && list[index]?.key === item.key) {
-          tileLinks().find((a) => tileKey(a) === item.key)?.scrollIntoView({ block: nearEnd ? 'start' : 'center' });
-        }
-      }, 300);
-    }
+    const block = nearEnd ? 'start' : 'center';
+    if (tile) return tile.scrollIntoView({ block });
+    scrollTo(0, Math.max(0, item.top - (nearEnd ? 0 : innerHeight / 2)));
+    seekTile(item, block, 8);
+  }
+
+  // The stored position can be stale (e.g. after a resize), so walk toward the tile
+  function seekTile(item, block, tries) {
+    setTimeout(() => {
+      if (!feed || list[index]?.key !== item.key) return;
+      const links = tileLinks();
+      const found = links.find((a) => statusOf(a) === item.id);
+      if (found) return found.scrollIntoView({ block });
+      const rank = new Map(feed.sorted.map((record, n) => [record.key, n]));
+      // Judge only by tiles on screen: others may be left over from before the jump
+      const loaded = links.filter((a) => { const r = a.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; })
+        .map((a) => rank.get(tileKey(a))).filter((n) => n !== undefined);
+      const target = rank.get(item.key);
+      if (loaded.length && loaded.every((n) => n < target)) scrollBy(0, innerHeight * 0.8);
+      else if (loaded.length && loaded.every((n) => n > target)) scrollBy(0, -innerHeight * 0.8);
+      if (tries > 1) seekTile(item, block, tries - 1);
+    }, 300);
   }
 
   function step(delta) {
@@ -850,8 +903,8 @@
   function open(srcs, requestedIndex = 0, name = 'x', source = null) {
     // Feed records arrive ready-made; a post's photo URLs are turned into the same shape
     const base = String(name || 'x').replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || 'x';
-    const records = source ? srcs : [...new Set(srcs.filter((src) => imageURL(src)))]
-      .map((src, i) => ({ key: src, src, prefix: base, number: i + 1 }));
+    const records = source ? srcs : srcs.filter((src) => imageURL(src))
+      .map((src, i) => ({ key: String(i), src, prefix: base, number: i + 1 }));
 
     if (!records.length) return;
 
@@ -926,9 +979,9 @@
   }
 
   box.addEventListener('pointerdown', (event) => {
-    if (event.target.closest?.('button')) return;
-    // Leave finger swipes on the strip to its own scrolling
-    if (event.pointerType === 'touch' && event.target.closest?.('.xg-thumbs')) return;
+    if (event.button !== 0 || event.target.closest?.('button')) return; // left button only
+    // A scrollable strip (and its scrollbar) is for scrolling, not for moving the image
+    if (event.target === thumbs && (event.pointerType === 'touch' || thumbs.scrollWidth > thumbs.clientWidth)) return;
 
     if (!points.size) moved = false;
 
@@ -949,6 +1002,8 @@
     const point = points.get(event.pointerId);
 
     if (!point) return;
+    // The release can get lost, e.g. to a context menu
+    if (event.pointerType === 'mouse' && !event.buttons) return points.delete(event.pointerId);
 
     const other = [...points].find(([pointerId]) => pointerId !== event.pointerId)?.[1];
 
@@ -1023,6 +1078,7 @@
 
   addEventListener('keydown', (event) => {
     if (box.style.display !== 'block' || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.stopPropagation(); // keep X's shortcuts (like, repost, reply...) off the page behind
 
     if (event.key === 'Tab') {
       const focusable = [...box.querySelectorAll('button:not([hidden])')]
@@ -1072,7 +1128,7 @@
   function menu() {
     if (menuId !== undefined) GM_unregisterMenuCommand(menuId);
 
-    const caption = `Carousel click: ${mode === 'gallery' ? 'Gallery' : 'As-is'} (switch)`;
+    const caption = `Photo click: ${mode === 'gallery' ? 'Gallery' : 'As-is'} (switch)`;
 
     menuId = GM_registerMenuCommand(caption, () => {
       mode = mode === 'gallery' ? 'asis' : 'gallery';
@@ -1106,7 +1162,7 @@
       return;
     }
 
-    const article = anchor.closest('article');
+    const article = anchor.closest(SCOPE);
     const id = statusOf(anchor);
 
     if (!article || !id || !belongsTo(anchor, article)) return;
@@ -1119,9 +1175,7 @@
     event.preventDefault();
     event.stopImmediatePropagation();
 
-    const current = img.currentSrc || img.src;
-
-    open(srcs, Math.max(0, srcs.indexOf(current)), prefixOf(article, id));
+    open(srcs, Math.max(0, srcs.numbers.indexOf(photoNumberOf(anchor))), prefixOf(article, id));
   }, true);
 
   function owned(article, selector) {
@@ -1132,13 +1186,13 @@
   const isEmbedded = (article) => !!article.parentElement?.closest('article');
 
   // Buttons go above the outer post's action row: one for its photos, one for a quoted post's
-  function updateButtons(article, ownerId, own, getTextColor) {
+  function updateButtons(article, own, getTextColor) {
     if (isEmbedded(article)) {
       owned(article, '.xg-open').forEach((button) => button.remove());
       return;
     }
     const targets = own ? [own] : [];
-    for (const quoted of article.querySelectorAll('article')) {
+    for (const quoted of article.querySelectorAll(SCOPE)) {
       const ids = [...new Set(owned(quoted, PHOTO_LINK).map(statusOf).filter(Boolean))];
       for (const id of ids) {
         const count = photos(quoted, id).length;
@@ -1146,13 +1200,12 @@
       }
     }
 
-    const existing = new Map(owned(article, '.xg-open').map((button) => [button.dataset.id, button]));
-    const actions = owned(article, '[role="group"]').find((group) =>
-      !group.querySelector(MEDIA) &&
-      !isInQuote(group, article, ownerId) &&
-      group.querySelectorAll('a,button,[role="button"]').length >= 3);
+    let bar = owned(article, '.xg-buttons')[0];
+    if (!targets.length) return bar?.remove();
+    bar ||= el('div', { className: 'xg-buttons' });
 
-    for (const target of targets) {
+    const existing = new Map([...bar.children].map((button) => [button.dataset.id, button]));
+    targets.forEach((target, position) => {
       let btn = existing.get(target.id);
       existing.delete(target.id);
       if (!btn) {
@@ -1161,39 +1214,39 @@
         created.onclick = (event) => {
           event.stopPropagation();
           const id = created.dataset.id;
-          const source = [article, ...article.querySelectorAll('article')].find((a) => photos(a, id).length);
+          const source = [article, ...article.querySelectorAll(SCOPE)].find((a) => photos(a, id).length);
           if (source) open(photos(source, id), 0, prefixOf(source, id));
         };
-        if (actions) actions.before(created);
-        else article.append(created);
         btn = created;
       }
       btn.style.color = getTextColor();
       const label = target.quoted && own ? 'Quoted gallery' : 'Gallery';
       const text = `⊞ ${label} (${target.count})`;
       if (btn.textContent !== text) btn.textContent = text;
-    }
+      if (bar.children[position] !== btn) bar.insertBefore(btn, bar.children[position] || null);
+    });
     existing.forEach((button) => button.remove());
+
+    // Your own posts' action row has no role="group", so find it by its reply button
+    const row = owned(article, '[data-engagement-action="reply"]')[0]?.parentElement ||
+      owned(article, '[role="group"]').find((group) =>
+        !group.querySelector(MEDIA) && group.querySelectorAll('a,button,[role="button"]').length >= 3);
+    if (row) { if (bar.nextElementSibling !== row) row.before(bar); }
+    else if (!bar.isConnected) article.append(bar);
   }
 
   function scanArticle(article, getTextColor) {
     if (!article?.isConnected || article.tagName !== 'ARTICLE') return;
 
-    const ownerId = articleStatusId(article);
-
-    // Single pass: group only the outer post's photos by status ID, excluding quote tweets.
-    const links = [];
+    // Single pass: group only this post's own photos by status ID
     const byStatus = new Map();
 
     for (const anchor of owned(article, PHOTO_LINK)) {
       const id = statusOf(anchor);
       if (!id) continue;
-      if (ownerId ? id !== ownerId : isInQuote(anchor, article, null)) continue;
 
       const img = anchor.querySelector(MEDIA);
       if (!img) continue;
-
-      links.push({ anchor, img, id });
 
       const number = photoNumberOf(anchor);
       const src = img.currentSrc || img.src;
@@ -1214,7 +1267,7 @@
     }
 
 
-    updateButtons(article, ownerId, multiId ? { id: multiId, count: multiCount } : null, getTextColor);
+    updateButtons(article, multiId ? { id: multiId, count: multiCount } : null, getTextColor);
 
   }
 
