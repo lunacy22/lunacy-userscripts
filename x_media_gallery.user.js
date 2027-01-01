@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.11.0
+// @version      2.11.1
 // @description  Zoomable original-quality photo gallery for X posts and profile Media tabs.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -192,6 +192,12 @@
   prevBtn.className += ' xg-nav xg-prev';
   nextBtn.className += ' xg-nav xg-next';
 
+  // Each record's prefix is "<user>_<post id>"
+  const viewBtn = button('View post', () => {
+    const [, user, id] = list[index]?.prefix.match(/^(.*)_(\d+)$/) || [];
+    if (id) GM_openInTab(`${location.origin}/${user === 'x' ? 'i' : user}/status/${id}`, { active: false });
+  });
+
   const openBtn = button('Open tab', () => {
     const src = list[index]?.src;
     if (!src) return;
@@ -209,7 +215,7 @@
 
   const bar = el('div', { className: 'xg-bar' },
     row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), closeBtn),
-    openBtn, openAllBtn, saveBtn, saveAllBtn);
+    viewBtn, openBtn, openAllBtn, saveBtn, saveAllBtn);
 
   const thumbs = el('div', { className: 'xg-thumbs' });
   const statusText = el('span');

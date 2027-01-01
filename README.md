@@ -49,6 +49,7 @@ To change settings, click the Violentmonkey icon on a YouTube tab and choose **â
 - Clicking a post photo opens a gallery with the original-quality image. Posts with several photos also get a **âŠž Gallery** button, including for a quoted post's photos.
 - On a profile's Media tab, the gallery moves through the grid and scrolls the page so that more photos load.
 - The gallery has zoom and pan, an auto-hiding thumbnail row, and a Retry button if an image fails to load.
+- **View post** opens the post of the photo you're viewing in a new tab.
 - Photos can be opened in new tabs or downloaded, one at a time or all together. **Download all** saves a single zip.
 
 Originals are fetched only in the gallery or when you open or download them, not while you scroll the feed.
