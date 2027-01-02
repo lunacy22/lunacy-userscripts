@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.13.0
+// @version      2.13.4
 // @description  Zoomable original-quality photo gallery for X posts and profile Media tabs.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -13,9 +13,9 @@
 // @grant        GM_openInTab
 // @grant        GM_xmlhttpRequest
 // @connect      pbs.twimg.com
-// @connect      cdn.syndication.twimg.com
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f1419'/%3E%3Crect x='11' y='15' width='42' height='34' rx='5' fill='none' stroke='%231d9bf0' stroke-width='4'/%3E%3Ccircle cx='24' cy='27' r='4.5' fill='%231d9bf0'/%3E%3Cpath d='M16 44l12-12 8 8 6-6 8 10' fill='none' stroke='%23e7e9ea' stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E
-// @inject-into  content
+// @sandbox      JavaScript
+// @inject-into  page
 // @run-at       document-idle
 // ==/UserScript==
 (() => {
@@ -148,13 +148,19 @@
 
   const main = el('img', { className: 'xg-main', draggable: false, alt: 'Original image' });
   const info = el('span');
-  const button = (text, fn, label = text) => el('button', {
-    className: 'xg-btn', textContent: text, type: 'button', 'aria-label': label, onclick: fn,
-  });
+  const button = (text, fn, label = text, shortcut = '', ariaShortcut = '') => {
+    const node = el('button', {
+      className: 'xg-btn', textContent: text, type: 'button', 'aria-label': label, onclick: fn,
+    });
+    // Native title tooltips work without another overlay and remain available to assistive tech.
+    if (shortcut) node.title = `${label} (${shortcut})`;
+    if (ariaShortcut) node.setAttribute('aria-keyshortcuts', ariaShortcut);
+    return node;
+  };
   const row = (...kids) => el('div', { className: 'xg-row' }, ...kids);
-  const prevBtn = button('‹', () => step(-1), 'Previous image');
-  const nextBtn = button('›', () => step(1), 'Next image');
-  const closeBtn = button('✕', () => close(), 'Close gallery');
+  const prevBtn = button('‹', () => step(-1), 'Previous image', '←', 'ArrowLeft');
+  const nextBtn = button('›', () => step(1), 'Next image', '→', 'ArrowRight');
+  const closeBtn = button('✕', () => close(), 'Close gallery', 'Esc', 'Escape');
   prevBtn.className += ' xg-nav xg-prev';
   nextBtn.className += ' xg-nav xg-next';
 
@@ -162,7 +168,7 @@
   const viewBtn = button('View post', () => {
     const [, user, id] = list[index]?.prefix.match(/^(.*)_(\d+)$/) || [];
     if (id) GM_openInTab(`${location.origin}/${user === 'x' ? 'i' : user}/status/${id}`, { active: false });
-  });
+  }, 'Open original post', 'V', 'V');
 
   const openBtn = button('Open tab', () => {
     const src = list[index]?.src;
@@ -173,21 +179,24 @@
       console.warn('Could not open image URL', error);
       setStatus('Invalid image URL', false, true);
     }
-  });
+  }, 'Open original image in a new tab', 'O', 'O');
 
-  const loadBtn = button('Load all post photos', () => loadPost());
+  const loadBtn = button('Load all post photos', () => loadPost(), 'Load all photos from this post', 'M', 'M');
   const postNote = el('span', { role: 'status' });
-  const openAllBtn = button('Open all', openAll);
-  const saveBtn = button('Download', () => save([list[index]].filter(Boolean), saveBtn));
-  const saveAllBtn = button('Download all', () => save(list.slice(), saveAllBtn));
+  const openAllBtn = button('Open all', openAll, 'Open all images in separate tabs', 'A', 'A');
+  const saveBtn = button('Download', () => save([list[index]].filter(Boolean), saveBtn), 'Download current image', 'D', 'D');
+  const saveAllBtn = button('Download all', () => save(list.slice(), saveAllBtn), 'Download all images', 'Shift+D', 'Shift+D');
 
   const bar = el('div', { className: 'xg-bar' },
-    row(info, button('Fit', () => reset()), button('1:1', () => zoom(1 / scale)), closeBtn),
+    row(info,
+      button('Fit', () => reset(), 'Fit image to window', 'F / 0', 'F 0'),
+      button('1:1', () => zoom(1 / scale), 'Show image at 100% scale', '1', '1'),
+      closeBtn),
     postNote, loadBtn, viewBtn, openBtn, openAllBtn, saveBtn, saveAllBtn);
 
   const thumbs = el('div', { className: 'xg-thumbs' });
   const statusText = el('span');
-  const retryBtn = button('Retry', () => show(index));
+  const retryBtn = button('Retry', () => show(index), 'Retry loading image', 'R', 'R');
   const status = el('div', { className: 'xg-status', role: 'status', 'aria-live': 'polite' }, statusText, retryBtn);
 
   const box = el('div', {
@@ -257,6 +266,7 @@
     clearTimeout(openTimer);
     openTimer = 0;
     openAllBtn.textContent = 'Open all';
+    openAllBtn.title = 'Open all images in separate tabs (A)';
   }
 
   // Open one background tab every 800ms; clicking the button again stops the queue.
@@ -287,6 +297,7 @@
         }
 
         openAllBtn.textContent = `Stop (${nextIndex}/${queue.length})`;
+        openAllBtn.title = 'Stop opening tabs (A)';
         openTimer = setTimeout(next, 800);
       } catch (error) {
         console.error('Gallery tab opening failed', error);
@@ -679,13 +690,13 @@
       const key = tileKey(a);
       const top = a.getBoundingClientRect().top + scrollY; // lets us return after X drops the tile
       const known = feed.items.get(key);
-      if (known) { known.top = top; known.multi ||= isStacked(a); continue; }
+      if (known) { known.top = top; continue; }
       const img = a.querySelector(MEDIA);
       const src = img.currentSrc || img.src;
       if (!imageURL(src)) continue;
       const id = statusOf(a);
       const user = a.getAttribute('href').match(/([^/]+)\/status\//)?.[1] || feed.user;
-      feed.items.set(key, { key, id, order: BigInt(id), number: photoNumberOf(a), src, top, multi: isStacked(a), prefix: `${user}_${id}` });
+      feed.items.set(key, { key, id, order: BigInt(id), number: photoNumberOf(a), src, top, prefix: `${user}_${id}` });
       added = true;
     }
     if (added) sortFeed();
@@ -697,73 +708,194 @@
       (a.order === b.order ? a.number - b.number : a.order > b.order ? -1 : 1));
   }
 
-  // X marks a multi-photo tile with a small icon over it
-  const isStacked = (a) => !!a.querySelector('svg') ||
-    (a.parentElement.querySelectorAll(PHOTO_LINK).length === 1 && !!a.parentElement.querySelector('svg'));
-
-  // The tile shows only the first photo. X's public embed lookup lists them all; asked only on request.
-  function fetchPostPhotos(id) {
-    const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/(0+|\.)/g, '');
-    return new Promise((resolve, reject) => GM_xmlhttpRequest({
-      method: 'GET',
-      url: `https://cdn.syndication.twimg.com/tweet-result?id=${id}&token=${token}`,
-      anonymous: true,
-      timeout: 20000,
-      onload: (response) => {
-        try {
-          const post = JSON.parse(response.responseText);
-          const media = post.mediaDetails?.filter((m) => m.type === 'photo').map((m) => m.media_url_https) ||
-            post.photos?.map((p) => p.url) || [];
-          const srcs = media.filter((src) => imageURL(src));
-          if (srcs.length) resolve(srcs); else reject(new Error('No photos listed'));
-        } catch (error) { reject(error); }
-      },
-      onerror: reject,
-      ontimeout: () => reject(new Error('Request timed out')),
-    }));
+  // Resolve linked Relay records without recursively walking unrelated tweet fields.
+  function resolveRelayCollection(value, source, depth = 0) {
+    if (!value || depth > 8) return [];
+    if (Array.isArray(value)) {
+      return value.flatMap((item) => resolveRelayCollection(item, source, depth + 1));
+    }
+    if (Array.isArray(value.__refs)) {
+      return value.__refs.flatMap((ref) =>
+        resolveRelayCollection(source.get(ref), source, depth + 1)
+      );
+    }
+    if (value.__ref) {
+      return resolveRelayCollection(source.get(value.__ref), source, depth + 1);
+    }
+    return [value];
   }
 
-  async function loadPost() {
+  // The redesigned X client keeps the full post media collection in Relay even when
+  // the Media tab DOM renders only the first photo. This must run in the page realm:
+  // content-world/Xray wrappers can hide or block access to React Fiber properties.
+  function relayPhotoSourcesFromElement(element, id) {
+    if (!element || !id) return null;
+
+    try {
+      const el = element.wrappedJSObject || element;
+      const fiberKey = Object.keys(el).find((key) => key.startsWith('__reactFiber$'));
+      if (!fiberKey) return null;
+
+      for (let fiber = el[fiberKey], depth = 0;
+           fiber && depth < 800;
+           fiber = fiber.return, depth++) {
+        const props = fiber.memoizedProps;
+        if (!props) continue;
+
+        // Some X components already carry the complete media list in their props.
+        const directList = props.mediaItems || props.tweet?.media_entities2 ||
+          props.tweet?.legacy?.extended_entities?.media;
+        if (Array.isArray(directList) && directList.some((item) => item?.media_url_https)) {
+          return [...new Set(directList
+            .filter((item) => item?.type === 'photo' && imageURL(item.media_url_https))
+            .map((item) => item.media_url_https))];
+        }
+
+        const environment = [
+          props,
+          props.value,
+          props.environment,
+          props.value?.environment,
+        ].find((candidate) => candidate && typeof candidate.getStore === 'function');
+
+        if (!environment) continue;
+
+        const source = environment.getStore()?.getSource();
+        if (!source || typeof source.get !== 'function') continue;
+
+        const tweet = source.get(btoa(`Tweet:${id}`));
+        if (!tweet) continue;
+
+        const collection = tweet.media_entities2 ?? tweet.legacy?.extended_entities?.media;
+        if (!collection) {
+          // Another provider/store may exist higher in the React tree.
+          continue;
+        }
+
+        const media = resolveRelayCollection(collection, source);
+        const urls = media
+          .filter((item) => item?.type === 'photo' && imageURL(item.media_url_https))
+          .map((item) => item.media_url_https);
+
+        return [...new Set(urls)];
+      }
+    } catch (error) {
+      console.warn('Could not retrieve post photos from X Relay store', error);
+    }
+
+    return null;
+  }
+
+  function getPostPhotos(record) {
+    if (!record) return null;
+    if (record.relayPhotos !== undefined) return record.relayPhotos;
+
+    // The tile's image is the best React Fiber starting point in the current X UI;
+    // nearby wrappers are fallbacks in case the tile markup changes.
+    const links = tileLinks();
+    const tile = links.find((anchor) => tileKey(anchor) === record.key) ||
+      links.find((anchor) => statusOf(anchor) === record.id);
+
+    if (!tile) return null;
+
+    // X currently attaches the most useful React props to the media image itself.
+    const image = tile.querySelector(MEDIA);
+    const candidates = image ? [image, tile] : [tile];
+    for (let parent = tile.parentElement, depth = 0;
+         parent && depth < 5;
+         parent = parent.parentElement, depth++) {
+      candidates.push(parent);
+    }
+
+    for (const element of candidates) {
+      const sources = relayPhotoSourcesFromElement(element, record.id);
+      if (sources !== null) {
+        record.relayPhotos = sources;
+        return sources;
+      }
+    }
+
+    return null;
+  }
+
+  function loadPost() {
     const current = feed;
     const record = list[index];
     if (!current || !record || record.total) return;
+
+    const srcs = getPostPhotos(record);
+    if (!Array.isArray(srcs)) {
+      setStatus('X media data is unavailable for this post. Reopen the Media tab and try again.', false, true);
+      return;
+    }
+
+    if (srcs.length === 0) {
+      setStatus('No photo records were found in X media data.', false, true);
+      return;
+    }
+
+    if (srcs.length === 1) {
+      record.total = 1;
+      markPost();
+      setStatus('This post has only one photo', false, true);
+      return;
+    }
+
     loadBtn.disabled = true;
     loadBtn.textContent = 'Loading post…';
+
     try {
-      const srcs = await fetchPostPhotos(record.id);
-      if (feed !== current) return;
       srcs.forEach((src, n) => {
         const key = `${record.id}/${n + 1}`;
-        const known = current.items.get(key);
-        if (known) known.total = srcs.length;
-        else current.items.set(key, { ...record, key, number: n + 1, src, total: srcs.length });
+        const item = current.items.get(key) || { ...record, key };
+        Object.assign(item, {
+          number: n + 1,
+          src,
+          total: srcs.length,
+          relayPhotos: srcs,
+        });
+        current.items.set(key, item);
       });
+
       record.total = srcs.length;
       sortFeed();
       refreshFeed();
-      if (srcs.length === 1 && list[index]?.id === record.id) setStatus('This post has only one photo', false, true);
     } catch (error) {
       console.warn('Could not load the post photos', error);
-      if (feed === current && list[index] === record) setStatus('Could not load this post. Try View post.', false, true);
+      if (feed === current && list[index]?.id === record.id) {
+        setStatus('Could not load this post.', false, true);
+      }
     } finally {
       loadBtn.disabled = false;
       markPost();
     }
   }
 
-  // Say which photos have siblings, and offer to load them
+  // Show the button only when Relay confirms that this post has multiple photos.
   function markPost() {
     const record = feed && list[index];
-    loadBtn.hidden = !record || !!record.total;
-    if (loadBtn.textContent !== 'Loading post…' || !loadBtn.disabled) loadBtn.textContent = 'Load all post photos';
+    const srcs = record ? getPostPhotos(record) : null;
+    const multi = Array.isArray(srcs) && srcs.length > 1;
+
+    loadBtn.hidden = !record || !multi || !!record.total;
+    if (!loadBtn.disabled) loadBtn.textContent = 'Load all post photos';
+
     postNote.textContent = !record ? ''
       : record.total > 1 ? `Photo ${record.number} of ${record.total} in this post`
-        : record.multi && !record.total ? '⧉ This post has more photos' : '';
+        : multi ? '⧉ This post has more photos'
+          : srcs === null ? 'Media info unavailable — try reopening this tile' : '';
     postNote.hidden = !postNote.textContent;
   }
 
   function openFeed(anchor) {
-    feed = { user: location.pathname.split('/')[1], items: new Map(), sorted: [], waiting: false, notice: false, timer: 0 };
+    feed = {
+      user: location.pathname.split('/')[1],
+      items: new Map(),
+      sorted: [],
+      waiting: false,
+      notice: false,
+      timer: 0,
+    };
     collectTiles();
     const items = feed.sorted;
     const start = items.findIndex((item) => item.key === tileKey(anchor));
@@ -772,7 +904,9 @@
   }
 
   function syncFeed() {
-    if (feed && box.style.display === 'block' && collectTiles()) refreshFeed();
+    if (!feed || box.style.display !== 'block') return;
+    if (collectTiles()) refreshFeed();
+    else markPost(); // an already-known tile may have been re-mounted by X virtualization
   }
 
   function refreshFeed() {
@@ -814,8 +948,9 @@
 
   // The stored position can be stale (e.g. after a resize), so walk toward the tile
   function seekTile(item, block, tries) {
+    const targetFeed = feed;
     setTimeout(() => {
-      if (!feed || list[index]?.key !== item.key) return;
+      if (!targetFeed || feed !== targetFeed || list[index]?.key !== item.key) return;
       const links = tileLinks();
       const found = links.find((a) => statusOf(a) === item.id);
       if (found) return found.scrollIntoView({ block });
@@ -861,7 +996,7 @@
         }, el('img', { src, loading: 'lazy', decoding: 'async', draggable: false, alt: '' }));
         node.dataset.key = key;
       }
-      node.title = `Image ${number + 1}`;
+      node.title = `Image ${number + 1} — select image`;
       node.setAttribute('aria-label', `Show image ${number + 1}`);
       if (thumbs.children[number] !== node) thumbs.insertBefore(node, thumbs.children[number] || null);
     });
@@ -1076,12 +1211,23 @@
 
   addEventListener('popstate', close);
 
+  function isEditableTarget(target) {
+    const element = target instanceof Element ? target : target?.parentElement;
+    return !!element?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"]');
+  }
+
+  function clickAvailable(control) {
+    if (!control.hidden && !control.disabled) control.click();
+  }
+
   addEventListener('keydown', (event) => {
-    if (box.style.display !== 'block' || event.ctrlKey || event.metaKey || event.altKey) return;
-    event.stopPropagation(); // keep X's shortcuts (like, repost, reply...) off the page behind
+    if (box.style.display !== 'block' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (isEditableTarget(event.target)) return;
+
+    event.stopPropagation(); // keep X's shortcuts off the page behind the gallery
 
     if (event.key === 'Tab') {
-      const focusable = [...box.querySelectorAll('button:not([hidden])')]
+      const focusable = [...box.querySelectorAll('button:not([hidden]):not(:disabled)')]
         .filter((node) => node.offsetParent !== null);
 
       if (!focusable.length) return;
@@ -1103,17 +1249,44 @@
       return;
     }
 
-    const actions = {
-      Escape: close,
-      ArrowLeft: () => step(-1),
-      ArrowRight: () => step(1),
-      '+': () => zoom(1.25),
-      '=': () => zoom(1.25),
-      '-': () => zoom(0.8),
-      '0': reset,
-    };
+    let action = null;
+    const key = event.key;
 
-    const action = actions[event.key];
+    // Shift is reserved for the explicit Download all chord, plus '+' on keyboards
+    // where it is produced by Shift+=.
+    if (event.shiftKey) {
+      if (event.code === 'KeyD') action = () => clickAvailable(saveAllBtn);
+      else if (key === '+') action = () => zoom(1.25);
+      else return;
+    } else {
+      switch (key) {
+        case 'Escape': action = close; break;
+        case 'ArrowLeft': action = () => step(-1); break;
+        case 'ArrowRight': action = () => step(1); break;
+        case '+':
+        case '=': action = () => zoom(1.25); break;
+        case '-': action = () => zoom(0.8); break;
+        case '0': action = reset; break;
+        case '1': action = () => zoom(1 / scale); break;
+        default: break;
+      }
+
+      if (!action) {
+        switch (event.code) {
+          case 'KeyF': action = reset; break;
+          case 'KeyV': action = () => clickAvailable(viewBtn); break;
+          case 'KeyO': action = () => clickAvailable(openBtn); break;
+          case 'KeyM': action = () => clickAvailable(loadBtn); break;
+          case 'KeyA': action = () => clickAvailable(openAllBtn); break;
+          case 'KeyD': action = () => clickAvailable(saveBtn); break;
+          case 'KeyR': action = () => clickAvailable(retryBtn); break;
+          default: break;
+        }
+      }
+    }
+
+    // Let held arrows/zoom keys repeat, but never repeatedly trigger downloads or tabs.
+    if (event.repeat && !['ArrowLeft', 'ArrowRight', '+', '=', '-'].includes(key)) return;
 
     if (action) {
       event.preventDefault();
