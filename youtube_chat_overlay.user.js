@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Live Chat Bubble Overlay
 // @namespace    https://www.youtube.com/
-// @version      2.9.2
+// @version      2.9.3
 // @description  Overlays YouTube live chat on the video with dim high-contrast bubbles, saved toggles, full-width theater mode, and a bars toggle button that fades with the player controls.
 // @license      PolyForm-Noncommercial-1.0.0
 // @updateURL    https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/youtube_chat_overlay.user.js
@@ -96,6 +96,8 @@
             height: auto !important;
             border: 1px solid rgba(255, 255, 255, 0.08) !important;
             box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24) !important;
+            backdrop-filter: blur(${CONFIG.barBlur}) !important;
+            -webkit-backdrop-filter: blur(${CONFIG.barBlur}) !important;
           }
           yt-live-chat-header-renderer::before,
           yt-live-chat-header-renderer::after {
@@ -125,6 +127,8 @@
             padding: 4px 8px !important;
             border: 1px solid rgba(255, 255, 255, 0.08) !important;
             box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24) !important;
+            backdrop-filter: blur(${CONFIG.barBlur}) !important;
+            -webkit-backdrop-filter: blur(${CONFIG.barBlur}) !important;
           }
           #input-panel::before,
           #input-panel::after,
@@ -202,6 +206,8 @@
           tp-yt-iron-pages#panel-pages > *:not(yt-live-chat-message-input-renderer) {
             background: ${CONFIG.popupBg} !important;
             border-radius: ${CONFIG.bubbleRadius} !important;
+            backdrop-filter: blur(${CONFIG.barBlur}) !important;
+            -webkit-backdrop-filter: blur(${CONFIG.barBlur}) !important;
           }
         `
         : `
@@ -468,6 +474,7 @@
 
     window.addEventListener('message', (event) => {
       if (event.origin !== 'https://www.youtube.com') return;
+      if (event.source !== window.parent) return;
       const data = event.data;
       if (!data || data.source !== 'yt-chat-bubble-overlay') return;
       if (typeof data.enabled === 'boolean') overlayEnabled = data.enabled;
@@ -594,7 +601,14 @@
   }
 
   // Release the gutter after 3 s of stillness, unless the pointer is on the chat or in the gutter
+  const useFirefoxPipGutter = Boolean(
+    CONFIG.firefoxPipGutter > 0 &&
+    CONFIG.overlaySide === 'right' &&
+    /Firefox/.test(navigator.userAgent)
+  );
+
   function armPointerTimer() {
+    if (!useFirefoxPipGutter) return;
     clearTimeout(pointerTimer);
     pointerTimer = setTimeout(() => {
       const rect = observedPlayer?.getBoundingClientRect();
@@ -607,27 +621,27 @@
   let pendingMouseX = 0;
   let pendingMouseY = 0;
 
-  document.addEventListener('mousemove', (e) => {
-    if (!isWatchPage() || !observedPlayer || !overlayEnabled || !CONFIG.firefoxPipGutter || CONFIG.overlaySide !== 'right') {
-      return;
-    }
-    pendingMouseX = e.clientX;
-    pendingMouseY = e.clientY;
-    if (mouseScheduled) return;
-    mouseScheduled = true;
-    requestAnimationFrame(() => {
-      mouseScheduled = false;
-      const rect = observedPlayer?.getBoundingClientRect();
-      if (!rect) return;
-      pointerX = pendingMouseX;
-      setPointerOnVideo(
-        pendingMouseX >= rect.left && pendingMouseX <= rect.right &&
-        pendingMouseY >= rect.top && pendingMouseY <= rect.bottom
-      );
-      armPointerTimer();
-    });
-  }, { capture: true, passive: true });
-  document.documentElement.addEventListener('mouseleave', () => setPointerOnVideo(false));
+  if (useFirefoxPipGutter) {
+    document.addEventListener('mousemove', (e) => {
+      if (!isWatchPage() || !observedPlayer || !overlayEnabled) return;
+      pendingMouseX = e.clientX;
+      pendingMouseY = e.clientY;
+      if (mouseScheduled) return;
+      mouseScheduled = true;
+      requestAnimationFrame(() => {
+        mouseScheduled = false;
+        const rect = observedPlayer?.getBoundingClientRect();
+        if (!rect) return;
+        pointerX = pendingMouseX;
+        setPointerOnVideo(
+          pendingMouseX >= rect.left && pendingMouseX <= rect.right &&
+          pendingMouseY >= rect.top && pendingMouseY <= rect.bottom
+        );
+        armPointerTimer();
+      });
+    }, { capture: true, passive: true });
+    document.documentElement.addEventListener('mouseleave', () => setPointerOnVideo(false));
+  }
   let wasShown = false;
   let domCheckScheduled = false;
 
@@ -639,14 +653,35 @@
     return Boolean(chat && !chat.hasAttribute('hidden') && chat.querySelector('iframe#chatframe'));
   }
 
-  const onChatEnter = () => { chatHovered = true; setPointerOnVideo(true); scheduleSync(); };
-  const onChatLeave = () => { chatHovered = false; armPointerTimer(); scheduleSync(); };
+  const onChatEnter = () => {
+    chatHovered = true;
+    if (useFirefoxPipGutter) setPointerOnVideo(true);
+    scheduleSync();
+  };
+  const onChatLeave = () => {
+    chatHovered = false;
+    armPointerTimer();
+    scheduleSync();
+  };
 
   const resizeObserver = new ResizeObserver(() => scheduleSync());
   const attrObserver = new MutationObserver(() => scheduleSync());
-  // Coalesce YouTube's constant DOM churn into one check per frame
-  const domObserver = new MutationObserver(() => {
-    if (domCheckScheduled) return;
+  const RELEVANT_DOM_SELECTOR = '#movie_player, ytd-watch-flexy, ytd-live-chat-frame#chat, iframe#chatframe';
+
+  function nodeContainsRelevantTarget(node) {
+    return Boolean(
+      node?.nodeType === 1 &&
+      (node.matches(RELEVANT_DOM_SELECTOR) || node.querySelector(RELEVANT_DOM_SELECTOR))
+    );
+  }
+
+  // Coalesce only mutations that can replace the player, watch container, or chat frame.
+  const domObserver = new MutationObserver((records) => {
+    const relevant = records.some((record) =>
+      Array.from(record.addedNodes).some(nodeContainsRelevantTarget) ||
+      Array.from(record.removedNodes).some(nodeContainsRelevantTarget)
+    );
+    if (!relevant || domCheckScheduled) return;
     domCheckScheduled = true;
     requestAnimationFrame(() => {
       domCheckScheduled = false;
@@ -1218,7 +1253,7 @@
     const width = Math.min(preferred, Math.floor(rect.width * 0.45));
     const top = Math.round(rect.top + CONFIG.topMargin);
     const onRight = CONFIG.overlaySide === 'right';
-    const gutter = onRight && pointerOnVideo && /Firefox/.test(navigator.userAgent) ? CONFIG.firefoxPipGutter : 0;
+    const gutter = onRight && pointerOnVideo && useFirefoxPipGutter ? CONFIG.firefoxPipGutter : 0;
     const left = Math.round(onRight
       ? rect.right - width - CONFIG.sideMargin - gutter
       : rect.left + CONFIG.sideMargin);
@@ -1234,7 +1269,13 @@
         limit = Math.min(limit, r.top - 8);
       }
     }
-    const height = Math.max(160, Math.floor(limit - top));
+    const availableHeight = Math.floor(limit - top);
+    if (availableHeight < 160) {
+      chat.classList.add('yt-chat-bubble-active', 'yt-chat-offscreen');
+      lastOverlayBox = null;
+      return;
+    }
+    const height = availableHeight;
 
     // Button: beside the chat when it is overlaid, otherwise in the player's corner
     const btnPos = !fsEl && CONFIG.scrollWithPage ? 'absolute' : 'fixed';
@@ -1342,6 +1383,8 @@
 
   window.addEventListener('message', (event) => {
     if (event.origin !== 'https://www.youtube.com') return;
+    const chatFrame = document.querySelector('ytd-live-chat-frame#chat iframe#chatframe');
+    if (!chatFrame || event.source !== chatFrame.contentWindow) return;
     const data = event.data;
     if (!data || data.source !== 'yt-chat-bubble-overlay') return;
     if (data.requestState) postStateToChat();

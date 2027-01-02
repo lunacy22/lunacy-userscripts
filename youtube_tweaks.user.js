@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Tweaks: Quality, Speed & Title
 // @namespace    https://violentmonkey.github.io/
-// @version      2.3.0
+// @version      2.3.1
 // @description  Selectable default resolution, speed and theater/normal view, plus a non-clickable, unclipped video title
 // @author       lunacy22
 // @license      PolyForm-Noncommercial-1.0.0
@@ -60,10 +60,13 @@
   if (GM_getValue('speed') === false) SETTINGS.speed.fallback = 'off';
   // 'speed' used to hold true/false, so the new value gets its own key
   const storageKey = (key) => (key === 'speed' ? 'rate' : key);
+  const isValidSetting = (key, value) =>
+    SETTINGS[key].choices.some(([choice]) => choice === value);
 
   const settings = {};
   for (const key in SETTINGS) {
-    settings[key] = GM_getValue(storageKey(key), SETTINGS[key].fallback);
+    const storedValue = GM_getValue(storageKey(key), SETTINGS[key].fallback);
+    settings[key] = isValidSetting(key, storedValue) ? storedValue : SETTINGS[key].fallback;
   }
 
   // ---------- Quality, speed & view ----------
@@ -71,6 +74,7 @@
   const QUALITIES = ['highres', 'hd2160', 'hd1440', 'hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'];
   // ID of the video each setting was last applied to
   const done = { resolution: null, speed: null, view: null };
+  let lastResolutionErrorId = null;
 
   function getVideoId() {
     if (location.pathname === '/watch') {
@@ -93,13 +97,26 @@
     if (data?.video_id !== id) return; // player not switched yet
 
     if (need('resolution')) {
-      const levels = (player.getAvailableQualityLevels?.() ?? []).filter((q) => q !== 'auto');
-      if (levels.length) {
+      const getQualityLevels = player.getAvailableQualityLevels;
+      const levels = typeof getQualityLevels === 'function'
+        ? (getQualityLevels.call(player) ?? []).filter((q) => q !== 'auto')
+        : [];
+      const setQualityRange = player.setPlaybackQualityRange;
+      if (levels.length && typeof setQualityRange === 'function') {
         // Chosen resolution or the next one below; otherwise the lowest available
         const wanted = QUALITIES.slice(QUALITIES.indexOf(settings.resolution));
         const quality = wanted.find((q) => levels.includes(q)) ?? levels.at(-1);
-        player.setPlaybackQualityRange?.(quality, quality);
-        done.resolution = id;
+        try {
+          setQualityRange.call(player, quality, quality);
+          done.resolution = id;
+          lastResolutionErrorId = null;
+        } catch (error) {
+          // Keep the setting pending so a later player event can retry.
+          if (lastResolutionErrorId !== id) {
+            lastResolutionErrorId = id;
+            console.warn('[YouTube Tweaks] Could not set playback quality:', error);
+          }
+        }
       }
     }
 
@@ -253,13 +270,14 @@
   // Runs for changes made in this tab or any other
   for (const key in SETTINGS) {
     GM_addValueChangeListener(storageKey(key), (name, oldValue, newValue) => {
-      settings[key] = newValue;
+      settings[key] = isValidSetting(key, newValue) ? newValue : SETTINGS[key].fallback;
       showValue(key);
       buildMenu();
       if (key === 'title') {
         syncStyle();
       } else if (key !== 'menuItems') {
         done[key] = null; // apply to the current video
+        if (key === 'resolution') lastResolutionErrorId = null;
         apply();
       }
     });
@@ -269,6 +287,7 @@
   syncStyle();
   buildMenu();
   document.addEventListener('click', onTitleClick, { capture: true });
+  document.addEventListener('fullscreenchange', () => requestAnimationFrame(apply));
   for (const type of ['loadeddata', 'playing', 'timeupdate']) {
     document.addEventListener(type, apply, true);
   }
