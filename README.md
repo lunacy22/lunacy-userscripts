@@ -44,7 +44,7 @@ To change settings, click the Violentmonkey icon on a YouTube tab and choose **â
 
 ## X Original Gallery
 
-`x_media_gallery.user.js` adds an original-quality photo gallery to X (`x.com` and `twitter.com`). Version **2.13.4** is listed by Violentmonkey as **X Full Aspect Ratio & Original Gallery**. It does not resize photos or videos in the feed.
+`x_media_gallery.user.js` adds an original-quality photo gallery to X (`x.com` and `twitter.com`). Version **2.13.5** is listed by Violentmonkey as **X Full Aspect Ratio & Original Gallery**. It does not resize photos or videos in the feed.
 
 - Clicking a post photo opens the gallery. Multi-photo posts also get a **âŠž Gallery** button; quoted-post galleries are supported.
 - On a profile's **Media** tab, the gallery moves through the loaded grid tiles and scrolls the page to let X load more. Use **Load all post photos** to add the other photos from the selected post.
@@ -57,6 +57,8 @@ Originals are fetched only when needed by the gallery, an open-tab action, or a 
 
 **Install:** with Violentmonkey enabled, open
 <https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/x_media_gallery.user.js>
+
+The script declares a metadata-only update URL and a separate download URL. Violentmonkey uses the download URL for update checks; Tampermonkey can use the metadata URL to check the version before downloading the full script. Automatic updates require installation from the hosted URL (or a userscript manager configured to use these URLs).
 
 The Violentmonkey menu switches photo clicks between **Gallery** and **As-is** (X's own viewer).
 

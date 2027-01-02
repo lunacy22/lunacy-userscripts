@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.13.5 — 2027-01-02
+
+- Add explicit `@updateURL` and `@downloadURL` metadata pointing to the repository's metadata-only and full userscript files.
+- Add `x_media_gallery.meta.js` for lightweight update checks.
+- Add repository homepage and issue tracker metadata.
+
 ## 2.13.4 — 2027-01-02
 
 - Retrieve complete post photo collections on profile Media tabs from X's in-page Relay data.
