@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         X Full Aspect Ratio & Original Gallery
 // @namespace    https://github.com/userscripts/x-full-aspect-gallery
-// @version      2.13.4
+// @version      2.13.5
 // @description  Zoomable original-quality photo gallery for X posts and profile Media tabs.
+// @updateURL    https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/x_media_gallery.meta.js
+// @downloadURL  https://raw.githubusercontent.com/lunacy22/lunacy-userscripts/main/x_media_gallery.user.js
+// @homepageURL  https://github.com/lunacy22/lunacy-userscripts
+// @supportURL   https://github.com/lunacy22/lunacy-userscripts/issues
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_addStyle
